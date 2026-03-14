@@ -22,12 +22,10 @@ class Color:
 
 
 def trigger_system_alert(command, risk, reasoning):
-    """Fires a macOS notification and an audible voice alert."""
+    """Fires a macOS notification with sound (display only, no voice announcement)."""
     title = "FRAUD DETECTED: " + command
     message = f"Risk: {risk}% | {reasoning}"
     os.system(f'osascript -e \'display notification "{message}" with title "{title}" sound name "Basso"\'')
-    if command in ["HANG UP", "ACTIVATE EXTENSION"]:
-        os.system(f'say "Alert. {command}. {reasoning}" &')
 
 
 # --- 1. MODEL INITIALIZATION ---
@@ -69,14 +67,13 @@ async def analyze_call(sid, data):
 You are a high-speed Fraud Detection AI. Analyze the transcript and metadata.
 
 LOGIC HIERARCHY:
-1. "ACTIVATE EXTENSION": Trigger this if the caller mentions a URL, asks to open a browser, or prepares to collect sensitive data.
-2. "HANG UP": Trigger this for confirmed scams, extortion, or synthetic audio (TTS=True or Artifacts > 0.6).
-3. "CONTINUE": Safe human conversation with no URLs.
+1. "HANG UP": Trigger this for confirmed scams, extortion, synthetic audio (TTS=True or Artifacts > 0.6), or when the caller mentions URLs or prepares to collect sensitive data.
+2. "CONTINUE": Safe human conversation with no actionable risk.
 
 OUTPUT STRICT JSON ONLY:
 {{
   "risk_percent": <int 0-100>,
-  "command": "<ACTIVATE EXTENSION | HANG UP | CONTINUE>",
+  "command": "<HANG UP | CONTINUE>",
   "reasoning": "<1-sentence forensic breakdown>",
   "suspicious_phrases": ["<exact quote 1>", "<exact quote 2>"]
 }}
@@ -106,9 +103,6 @@ OUTPUT STRICT JSON ONLY:
         if command == "CONTINUE":
             status_color = Color.GREEN
             status_tag = "[SAFE]"
-        elif command == "ACTIVATE EXTENSION":
-            status_color = Color.YELLOW
-            status_tag = "[ACTION REQUIRED]"
         else:
             status_color = Color.RED
             status_tag = "[SCAM ALERT]"
