@@ -1,0 +1,564 @@
+// FraudShield — Content Script
+// Smart scanning: only auto-triggers AI when sensitive input fields are detected.
+// For pages without sensitive forms, the user can manually trigger via popup.
+// This avoids wasteful API calls on every page.
+
+(function () {
+  'use strict';
+
+  const DEBOUNCE_MS = 1000;         // Wait 1s after sensitive field detected before analyzing
+  const REANALYZE_INTERVAL = 90000; // Don't re-scan same page more than once per 90s
+
+  // ─── Sensitive field patterns (field name/id/placeholder/label) ──────────────
+  const SENSITIVE_PATTERNS = {
+    username:      /user.?name|login|log.?in|sign.?in|email.?address|member.?id|customer.?id|account.?email/i,
+    credit_card:   /card.?num|cc.?num|credit.?card|card.?no|cardnumber|pan\b|card$|name.?on.?card|cardholder/i,
+    cvv:           /cvv|cvc|csc|security.?code|card.?code|verification.?code/i,
+    ssn:           /social.?security|ssn|sin\b|social.?insurance/i,
+    bank_account:  /account.?num|bank.?account|routing|transit.?num|sort.?code/i,
+    password:      /password|passwd|pass\b/i,
+    pin:           /\bpin\b|atm.?pin|passcode/i,
+    dob:           /date.?of.?birth|birthday|birth.?date|\bdob\b/i,
+    passport:      /passport/i,
+    tax_id:        /tax.?id|\bein\b|\btin\b|\bitin\b/i,
+    crypto_wallet: /wallet.?addr|private.?key|seed.?phrase|mnemonic/i,
+    wire_transfer: /wire.?transfer|\biban\b|\bswift\b|\bbic\b/i,
+    billing:       /billing|payment.?info|pay.?now|checkout|expir/i,
+    expiry:        /expir|exp.?date|exp.?month|exp.?year|valid.?thru|valid.?until|mm\s*\/\s*yy|mm\s*yyyy/i,
+  };
+
+  const USERNAME_LIKE_PATTERNS = /user.?name|login|log.?in|sign.?in|email|member.?id|customer.?id|identifier/i;
+  const CARD_LIKE_PATTERNS = /card|credit|debit|name.?on.?card|cardholder|cvv|cvc|security.?code|expir|exp.?date|valid.?thru/i;
+
+  const SENSITIVE_INPUT_TYPES = ['password', 'tel'];
+
+  // autocomplete values that browsers use for financial/auth fields
+  const SENSITIVE_AUTOCOMPLETE = [
+    'username', 'email', 'current-password', 'new-password', 'one-time-code',
+    'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year',
+    'cc-name', 'cc-type', 'transaction-amount', 'cc-additional-name',
+  ];
+
+  // ─── Page-level signals: checkout/payment page even without obvious field names ─
+  // Apple, Stripe, etc. obfuscate field names — but the page URL/title gives it away
+  const PAGE_LEVEL_PATTERNS = [
+    /checkout/i,
+    /payment/i,
+    /billing/i,
+    /order.?review/i,
+    /place.?order/i,
+    /purchase/i,
+    /pay.?now/i,
+    /add.?card/i,
+    /card.?details/i,
+    /secure.?pay/i,
+  ];
+
+  const AUTH_PAGE_PATTERNS = [
+    /login/i,
+    /log.?in/i,
+    /sign.?in/i,
+    /authenticate/i,
+    /verification/i,
+    /verify.?identity/i,
+    /two.?factor/i,
+    /2fa/i,
+    /otp/i,
+    /account.?access/i,
+  ];
+
+  function isPaymentPageByContext() {
+    const signals = [
+      effectiveUrl,
+      window.location.pathname,
+      document.title,
+      document.querySelector('h1')?.textContent || '',
+      document.querySelector('h2')?.textContent || '',
+    ].join(' ');
+    return PAGE_LEVEL_PATTERNS.some((p) => p.test(signals));
+  }
+
+  function isAuthPageByContext() {
+    const signals = [
+      effectiveUrl,
+      window.location.pathname,
+      document.title,
+      document.querySelector('h1')?.textContent || '',
+      document.querySelector('h2')?.textContent || '',
+    ].join(' ');
+    return AUTH_PAGE_PATTERNS.some((p) => p.test(signals));
+  }
+
+  let lastAnalysisTime = 0;
+  let analysisInProgress = false;
+  let overlayVisible = false;
+  let mobileAlertActive = false;
+  let debounceTimer = null;
+  let pageBlocked = false;
+
+  const effectiveUrl = window.top !== window.self
+    ? (document.referrer || window.location.href)
+    : window.location.href;
+  const effectiveDomain = (() => { try { return new URL(effectiveUrl).hostname; } catch { return window.location.hostname; } })();
+
+  init();
+
+  function init() {
+    if (window.location.href.startsWith('chrome://') ||
+        window.location.href.startsWith('chrome-extension://') ||
+        window.location.href.startsWith('about:')) return;
+
+    chrome.runtime.sendMessage({ type: 'GET_MOBILE_STATE' }, (resp) => {
+      if (chrome.runtime.lastError) return;
+      if (resp?.active) {
+        mobileAlertActive = true;
+        showMobileAlertBanner(resp.message);
+      }
+    });
+
+    chrome.runtime.onMessage.addListener(onBackgroundMessage);
+    setupDOMObserver();
+
+    setTimeout(checkAndMaybeTrigger, 1500);
+    setTimeout(checkAndMaybeTrigger, 3500);
+    setTimeout(checkAndMaybeTrigger, 6000);
+  }
+
+  function setupDOMObserver() {
+    let mutationDebounce = null;
+
+    const observer = new MutationObserver(() => {
+      clearTimeout(mutationDebounce);
+      mutationDebounce = setTimeout(checkAndMaybeTrigger, 800);
+    });
+
+    observer.observe(document.body || document.documentElement, {
+      childList: true,
+      subtree: true,
+    });
+  }
+
+  function checkAndMaybeTrigger() {
+    if (pageBlocked) return;
+
+    const scan = scanPage();
+    const shouldScan = scan.hasSensitive
+      || scan.hasLoginForm
+      || scan.hasCardForm
+      || scan.hasCredentialForm
+      || scan.hasUsernameOnlyForm
+      || scan.hasCardLikeForm
+      || scan.hasPaymentIframe
+      || scan.hasAuthIframe
+      || (isPaymentPageByContext() && scan.allFields.length > 0)
+      || (isAuthPageByContext() && scan.allFields.length > 0);
+
+    if (shouldScan) {
+      clearTimeout(debounceTimer);
+      debounceTimer = setTimeout(() => runAnalysis(), DEBOUNCE_MS);
+    }
+  }
+
+  function onBackgroundMessage(message) {
+    if (message.type === 'MOBILE_ALERT') {
+      mobileAlertActive = message.active;
+      if (message.active) showMobileAlertBanner(message.message);
+      else removeMobileAlertBanner();
+    }
+
+    if (message.type === 'TRIGGER_ANALYSIS') {
+      runAnalysis(true);
+    }
+
+    if (message.type === 'BLOCK_PAGE') {
+      showScamBlockPage(message.flags || [], message.blockMessage, message.blockTitle, message.riskScore, message.riskLevel, message.riskBreakdown || []);
+    }
+
+    if (message.type === 'CLEAR_BLOCK_PAGE') {
+      removeScamBlockPage();
+    }
+  }
+
+  function runAnalysis(force = false) {
+    if (pageBlocked) return;
+    if (!effectiveUrl || effectiveUrl.startsWith('chrome://') || effectiveUrl.startsWith('chrome-extension://')) return;
+
+    const now = Date.now();
+    if (!force && now - lastAnalysisTime < REANALYZE_INTERVAL) return;
+    if (analysisInProgress) return;
+
+    analysisInProgress = true;
+    lastAnalysisTime = now;
+
+    const scan = scanPage();
+    showScanningBadge();
+
+    chrome.runtime.sendMessage({
+      type: 'ANALYZE_PAGE',
+      payload: {
+        html: document.documentElement.outerHTML.slice(0, 15000),
+        url: effectiveUrl,
+        domain: effectiveDomain,
+        forms: scan.forms,
+        inputSummary: {
+          sensitiveFields: scan.sensitiveFields,
+          totalFields: scan.allFields.length,
+          sensitiveCount: scan.sensitiveFields.length,
+          sensitiveTypes: [...new Set(scan.sensitiveFields.map((f) => f.sensitiveType).filter(Boolean))],
+          hasSensitiveInputs: scan.hasSensitive,
+          hasLoginForm: scan.hasLoginForm,
+          hasCardForm: scan.hasCardForm,
+          hasCredentialForm: scan.hasCredentialForm,
+          hasUsernameOnlyForm: scan.hasUsernameOnlyForm,
+          hasCardLikeForm: scan.hasCardLikeForm,
+          hasPaymentIframe: scan.hasPaymentIframe,
+          hasAuthIframe: scan.hasAuthIframe,
+          iframeSignals: scan.iframeSignals,
+        },
+      },
+    }, (response) => {
+      analysisInProgress = false;
+      hideScanningBadge();
+      if (chrome.runtime.lastError) return;
+
+      const result = response?.result;
+      if (!result) return;
+
+      if (result.blocked) {
+        showScamBlockPage(result.flags || [], result.blockMessage, result.blockTitle, result.riskScore, result.riskLevel, result.riskBreakdown || []);
+        return;
+      }
+
+      if (result.flags?.length > 0) {
+        showFlagOverlay(result.flags, result.riskScore, result.riskLevel);
+      }
+    });
+  }
+
+  function scanPage() {
+    const allInputs = Array.from(document.querySelectorAll('input, textarea, select'));
+    const forms = Array.from(document.querySelectorAll('form'));
+    const iframes = Array.from(document.querySelectorAll('iframe'));
+    const sensitiveFields = [];
+    const allFields = [];
+
+    let hasPasswordField = false;
+    let hasUsernameField = false;
+    let hasCardAutocomplete = false;
+    let hasCardLikeField = false;
+
+    allInputs.forEach((input) => {
+      if (['hidden', 'submit', 'button', 'reset', 'image'].includes(input.type)) return;
+
+      const fieldInfo = extractFieldInfo(input);
+      allFields.push(fieldInfo);
+      if (fieldInfo.sensitive) sensitiveFields.push(fieldInfo);
+
+      if (input.type === 'password') hasPasswordField = true;
+
+      const ac = (input.getAttribute('autocomplete') || '').toLowerCase();
+      if (['username', 'email'].includes(ac)) hasUsernameField = true;
+      if (ac.startsWith('cc-') || ac === 'transaction-amount') hasCardAutocomplete = true;
+
+      const textToCheck = `${fieldInfo.name} ${fieldInfo.id} ${fieldInfo.placeholder || ''} ${fieldInfo.label || ''} ${fieldInfo.autocomplete || ''}`;
+
+      if (USERNAME_LIKE_PATTERNS.test(textToCheck) || ['email'].includes(fieldInfo.type)) {
+        hasUsernameField = true;
+      }
+      if (CARD_LIKE_PATTERNS.test(textToCheck)) {
+        hasCardLikeField = true;
+      }
+
+      if (['text', 'email'].includes(input.type) && input.closest('form')) {
+        const siblingPassword = input.closest('form').querySelector('input[type="password"]');
+        if (siblingPassword) hasUsernameField = true;
+      }
+    });
+
+    const iframeSignals = iframes.map((iframe) => {
+      const iframeText = [
+        iframe.src || '',
+        iframe.name || '',
+        iframe.title || '',
+        iframe.id || '',
+        iframe.getAttribute('aria-label') || '',
+      ].join(' ');
+
+      const looksLikePayment = PAGE_LEVEL_PATTERNS.some((p) => p.test(iframeText))
+        || /stripe|braintree|checkout|payment|card|pay/i.test(iframeText);
+      const looksLikeAuth = AUTH_PAGE_PATTERNS.some((p) => p.test(iframeText))
+        || /auth|login|signin|verify|otp|password/i.test(iframeText);
+
+      return {
+        src: iframe.src || '',
+        title: iframe.title || '',
+        name: iframe.name || '',
+        looksLikePayment,
+        looksLikeAuth,
+      };
+    });
+
+    const hasPaymentIframe = iframeSignals.some((f) => f.looksLikePayment);
+    const hasAuthIframe = iframeSignals.some((f) => f.looksLikeAuth);
+
+    const formSummaries = forms.map((form) => ({
+      action: form.action || effectiveUrl,
+      method: form.method || 'GET',
+      id: form.id,
+      fieldCount: form.querySelectorAll('input, textarea, select').length,
+    }));
+
+    return {
+      hasSensitive: sensitiveFields.length > 0,
+      hasLoginForm: hasPasswordField,
+      hasCardForm: hasCardAutocomplete,
+      hasCredentialForm: hasPasswordField && hasUsernameField,
+      hasUsernameOnlyForm: hasUsernameField && !hasPasswordField,
+      hasCardLikeForm: hasCardLikeField,
+      hasPaymentIframe,
+      hasAuthIframe,
+      iframeSignals,
+      sensitiveFields,
+      allFields,
+      forms: formSummaries,
+    };
+  }
+
+  function extractFieldInfo(input) {
+    const name = (input.name || '').toLowerCase();
+    const id = (input.id || '').toLowerCase();
+    const placeholder = (input.placeholder || '').toLowerCase();
+    const label = getLabel(input).toLowerCase();
+    const autocomplete = (input.getAttribute('autocomplete') || '').toLowerCase();
+    const type = (input.type || 'text').toLowerCase();
+    const textToCheck = `${name} ${id} ${placeholder} ${label} ${autocomplete}`;
+
+    let sensitive = false;
+    let sensitiveType = null;
+
+    if (SENSITIVE_INPUT_TYPES.includes(type)) {
+      sensitive = true;
+      sensitiveType = type === 'password' ? 'password' : 'phone';
+    }
+    if (SENSITIVE_AUTOCOMPLETE.includes(autocomplete)) {
+      sensitive = true;
+      sensitiveType = autocomplete;
+    }
+    for (const [key, pattern] of Object.entries(SENSITIVE_PATTERNS)) {
+      if (pattern.test(textToCheck)) {
+        sensitive = true;
+        sensitiveType = key;
+        break;
+      }
+    }
+
+    return {
+      type,
+      name,
+      id,
+      placeholder: input.placeholder,
+      label: getLabel(input),
+      autocomplete,
+      sensitive,
+      sensitiveType,
+    };
+  }
+
+  function getLabel(input) {
+    if (input.id) {
+      try {
+        const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
+        if (label) return label.textContent.trim();
+      } catch (e) {}
+    }
+    const parentLabel = input.closest('label');
+    if (parentLabel) return parentLabel.textContent.trim();
+    return input.getAttribute('aria-label') || '';
+  }
+
+  function showMobileAlertBanner(message) {
+    if (document.getElementById('fs-mobile-banner')) return;
+    const banner = document.createElement('div');
+    banner.id = 'fs-mobile-banner';
+    banner.innerHTML = `
+      <div style="position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(135deg,#cf352e 0%,#8b1a16 100%);color:#F9F6EE;font-family:'Georgia',serif;padding:12px 20px;display:flex;align-items:center;gap:12px;box-shadow:0 4px 20px rgba(207,53,46,0.5);border-bottom:2px solid rgba(249,246,238,0.3);">
+        <div style="font-size:22px;flex-shrink:0;">📱</div>
+        <div style="flex:1;">
+          <div style="font-size:12px;font-weight:bold;letter-spacing:0.08em;text-transform:uppercase;opacity:0.8;margin-bottom:2px;">FraudShield Mobile Alert</div>
+          <div style="font-size:14px;">${escapeHtml(message || 'Your mobile device flagged this session as suspicious. Do not enter financial info.')}</div>
+        </div>
+        <button id="fs-banner-dismiss" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:#F9F6EE;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:12px;flex-shrink:0;">Dismiss</button>
+      </div>`;
+    document.body.prepend(banner);
+    document.getElementById('fs-banner-dismiss')?.addEventListener('click', () => banner.remove());
+  }
+
+  function removeMobileAlertBanner() {
+    document.getElementById('fs-mobile-banner')?.remove();
+  }
+
+  function showScanningBadge() {
+    if (document.getElementById('fs-scan-badge') || pageBlocked) return;
+    const badge = document.createElement('div');
+    badge.id = 'fs-scan-badge';
+    badge.innerHTML = `
+      <style>@keyframes fs-pulse{0%,100%{opacity:1}50%{opacity:0.55}}@keyframes fs-spin{to{transform:rotate(360deg)}}</style>
+      <div style="position:fixed;bottom:20px;right:20px;z-index:2147483646;background:#0d031b;border:1px solid rgba(207,53,46,0.45);border-radius:8px;color:#F9F6EE;padding:9px 15px;font-family:'Georgia',serif;font-size:13px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 20px rgba(0,0,0,0.5);animation:fs-pulse 1.5s infinite;">
+        <div style="width:13px;height:13px;border:2px solid #cf352e;border-top-color:transparent;border-radius:50%;animation:fs-spin 0.8s linear infinite;flex-shrink:0;"></div>
+        FraudShield scanning…
+      </div>`;
+    document.body.appendChild(badge);
+  }
+
+  function hideScanningBadge() {
+    document.getElementById('fs-scan-badge')?.remove();
+  }
+
+  function showScamBlockPage(flags, message, title, riskScore = null, riskLevel = null, riskBreakdown = []) {
+    document.getElementById('fs-flag-overlay')?.remove();
+    hideScanningBadge();
+    pageBlocked = true;
+
+    const primaryDangerFlag = (flags || []).find((f) => f.severity === 'danger') || {};
+    const blockTitle = title || primaryDangerFlag.title || 'Website Blocked';
+    const blockMessage = message
+      || primaryDangerFlag.description
+      || 'FraudShield blocked this page because it appears to be a scam or phishing website.';
+    const details = primaryDangerFlag.details || 'Sensitive information could be at risk on this page.';
+    const riskSummary = riskScore == null ? '' : `Layered risk score: ${riskScore}/100${riskLevel ? ` (${riskLevel.toUpperCase()})` : ''}.`;
+    const breakdownSummary = Array.isArray(riskBreakdown) && riskBreakdown.length
+      ? riskBreakdown.slice(0, 4).map((item) => `+${item.points} ${item.label}`).join(' • ')
+      : ''; 
+
+    if (document.getElementById('fs-block-page')) {
+      const titleEl = document.getElementById('fs-block-title');
+      const msgEl = document.getElementById('fs-block-message');
+      const detailsEl = document.getElementById('fs-block-details');
+      const scoreEl = document.getElementById('fs-block-risk');
+      const breakdownEl = document.getElementById('fs-block-breakdown');
+      if (titleEl) titleEl.textContent = blockTitle;
+      if (msgEl) msgEl.textContent = blockMessage;
+      if (detailsEl) detailsEl.textContent = details;
+      if (scoreEl) scoreEl.textContent = riskSummary;
+      if (breakdownEl) breakdownEl.textContent = breakdownSummary;
+      return;
+    }
+
+    document.documentElement.style.overflow = 'hidden';
+    document.body.style.overflow = 'hidden';
+
+    const overlay = document.createElement('div');
+    overlay.id = 'fs-block-page';
+    overlay.innerHTML = `
+      <div style="position:fixed;inset:0;z-index:2147483647;background:linear-gradient(180deg,#120202 0%,#250606 55%,#0d031b 100%);color:#F9F6EE;font-family:Georgia,serif;display:flex;align-items:center;justify-content:center;padding:24px;">
+        <div style="width:min(760px,96vw);background:rgba(10,6,18,0.92);border:1px solid rgba(207,53,46,0.45);border-radius:18px;box-shadow:0 20px 80px rgba(0,0,0,0.6);padding:28px 24px;">
+          <div style="display:flex;align-items:center;gap:14px;margin-bottom:18px;">
+            <div style="width:56px;height:56px;border-radius:50%;background:#cf352e;display:flex;align-items:center;justify-content:center;font-size:30px;flex-shrink:0;">🛑</div>
+            <div>
+              <div style="font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:#e6b6b0;font-weight:bold;">FraudShield Protection</div>
+              <h1 id="fs-block-title" style="margin:4px 0 0 0;font-size:30px;line-height:1.15;">${escapeHtml(blockTitle)}</h1>
+            </div>
+          </div>
+
+          <div id="fs-block-message" style="font-size:18px;line-height:1.5;color:#f5dfdb;margin-bottom:12px;">
+            ${escapeHtml(blockMessage)}
+          </div>
+
+          <div id="fs-block-details" style="font-size:14px;line-height:1.6;color:#d7c5c0;margin-bottom:10px;">
+            ${escapeHtml(details)}
+          </div>
+
+          <div id="fs-block-risk" style="font-size:13px;line-height:1.5;color:#f0ccc6;margin-bottom:6px;">${escapeHtml(riskSummary)}</div>
+          <div id="fs-block-breakdown" style="font-size:12px;line-height:1.5;color:#bea8a1;margin-bottom:18px;">${escapeHtml(breakdownSummary)}</div>
+
+          <div style="font-size:13px;color:#bfa9a2;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px;margin-bottom:18px;">
+            Domain: ${escapeHtml(effectiveDomain)}<br>
+            Advice: close this page and do not enter passwords, card numbers, banking details, or verification codes.
+          </div>
+
+          <div style="display:flex;gap:10px;flex-wrap:wrap;">
+            <button id="fs-back-button" style="background:#cf352e;color:#fff;border:none;border-radius:10px;padding:12px 16px;font-size:14px;font-weight:bold;cursor:pointer;">Go Back</button>
+            <button id="fs-close-tab-button" style="background:rgba(255,255,255,0.08);color:#F9F6EE;border:1px solid rgba(255,255,255,0.18);border-radius:10px;padding:12px 16px;font-size:14px;cursor:pointer;">Close Tab</button>
+          </div>
+        </div>
+      </div>`;
+
+    document.documentElement.appendChild(overlay);
+
+    document.getElementById('fs-back-button')?.addEventListener('click', () => {
+      history.back();
+    });
+
+    document.getElementById('fs-close-tab-button')?.addEventListener('click', () => {
+      window.close();
+    });
+  }
+
+  function removeScamBlockPage() {
+    pageBlocked = false;
+    document.getElementById('fs-block-page')?.remove();
+    document.documentElement.style.overflow = '';
+    document.body.style.overflow = '';
+  }
+
+  function showFlagOverlay(flags, riskScore = null, riskLevel = null) {
+    if (pageBlocked) return;
+
+    document.getElementById('fs-flag-overlay')?.remove();
+    overlayVisible = true;
+
+    const hasDanger = flags.some((f) => f.severity === 'danger');
+    const color = hasDanger ? '#cf352e' : '#e07b00';
+    const bg = hasDanger
+      ? 'linear-gradient(160deg,#1c0505 0%,#0d031b 100%)'
+      : 'linear-gradient(160deg,#1c0e03 0%,#0d031b 100%)';
+
+    const flagsHTML = flags.map((flag) => {
+      const icon = { mobile_alert: '📱', fake_site: '🎭', content_mismatch: '⚠️' }[flag.type] || '⚠️';
+      const sc = flag.severity === 'danger' ? '#cf352e' : '#e07b00';
+      return `
+        <div style="border:1px solid ${sc}40;border-left:3px solid ${sc};border-radius:6px;padding:11px 13px;margin-bottom:9px;background:rgba(0,0,0,0.25);">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">
+            <span style="font-size:15px;">${icon}</span>
+            <span style="font-size:12px;font-weight:bold;color:${sc};letter-spacing:0.05em;text-transform:uppercase;flex:1;">${escapeHtml(flag.title || flag.type)}</span>
+            <span style="font-size:9px;padding:2px 7px;border-radius:10px;background:${sc}28;color:${sc};font-weight:bold;text-transform:uppercase;letter-spacing:0.1em;">${flag.severity}</span>
+          </div>
+          <div style="font-size:12px;color:#d4c9b8;line-height:1.5;">${escapeHtml(flag.description || '')}</div>
+          ${flag.details ? `<div style="font-size:11px;color:#9a8878;margin-top:5px;line-height:1.45;font-style:italic;">${escapeHtml(flag.details)}</div>` : ''}
+        </div>`;
+    }).join('');
+
+    const overlay = document.createElement('div');
+    overlay.id = 'fs-flag-overlay';
+    overlay.innerHTML = `
+      <style>@keyframes fs-slideIn{from{transform:translateY(16px);opacity:0}to{transform:translateY(0);opacity:1}}</style>
+      <div style="position:fixed;bottom:20px;right:20px;z-index:2147483645;width:355px;max-height:78vh;overflow-y:auto;background:${bg};border:1px solid ${color}55;border-radius:12px;color:#F9F6EE;font-family:'Georgia',serif;box-shadow:0 8px 40px rgba(207,53,46,0.28),0 0 0 1px rgba(207,53,46,0.08);animation:fs-slideIn 0.3s ease-out;">
+        <div style="padding:13px 15px;border-bottom:1px solid ${color}28;display:flex;align-items:center;gap:10px;">
+          <div style="width:27px;height:27px;background:${color};border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0;">🛡️</div>
+          <div style="flex:1;">
+            <div style="font-size:13px;font-weight:bold;letter-spacing:0.04em;">FraudShield Alert</div>
+            <div style="font-size:10px;opacity:0.55;">${flags.length} issue${flags.length !== 1 ? 's' : ''} detected</div>
+          </div>
+          <button id="fs-close-overlay" style="background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);color:#F9F6EE;width:22px;height:22px;border-radius:50%;cursor:pointer;font-size:13px;line-height:1;flex-shrink:0;">×</button>
+        </div>
+        <div style="padding:13px;">
+          ${riskScore == null ? '' : `<div style="font-size:12px;color:#f0d2c8;margin-bottom:10px;padding:8px 10px;border:1px solid ${color}30;border-radius:8px;background:rgba(255,255,255,0.03);">Layered risk score: <strong>${escapeHtml(String(riskScore))}/100</strong>${riskLevel ? ` • ${escapeHtml(String(riskLevel).toUpperCase())}` : ''}</div>`}
+          ${flagsHTML}
+          <div style="font-size:10px;color:#706050;text-align:center;margin-top:6px;">Do not enter financial information on this page</div>
+        </div>
+      </div>`;
+
+    document.body.appendChild(overlay);
+    document.getElementById('fs-close-overlay')?.addEventListener('click', () => {
+      overlay.remove();
+      overlayVisible = false;
+    });
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+})();
