@@ -1,0 +1,24 @@
+{
+  "name": "genaifraud",
+  "version": "1.0.0",
+  "description": "GenAI Fraud Etc",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Raiden-Makoto/GenAIFraud.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "bugs": {
+    "url": "https://github.com/Raiden-Makoto/GenAIFraud/issues"
+  },
+  "homepage": "https://github.com/Raiden-Makoto/GenAIFraud#readme",
+  "dependencies": {
+    "@google/generative-ai": "^0.24.1"
+  }
+}

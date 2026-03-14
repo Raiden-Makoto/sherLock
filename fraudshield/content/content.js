@@ -37,6 +37,8 @@
     'username', 'email', 'current-password', 'new-password', 'one-time-code',
     'cc-number', 'cc-csc', 'cc-exp', 'cc-exp-month', 'cc-exp-year',
     'cc-name', 'cc-type', 'transaction-amount', 'cc-additional-name',
+    // Birthday / age-gate fields
+    'bday', 'bday-day', 'bday-month', 'bday-year',
   ];
 
   // ─── Page-level signals: checkout/payment page even without obvious field names ─
@@ -142,6 +144,14 @@
     if (pageBlocked) return;
 
     const scan = scanPage();
+
+    // Treat any kind of user-input surface as a signal to run at least one
+    // analysis so that generic forms (e.g., Google Forms, surveys, wizards)
+    // still get scanned even when field names are obfuscated.
+    const hasAnyUserInput =
+      scan.allFields.length > 0 ||
+      document.querySelector('form,input,textarea,select,[contenteditable="true"],[role="textbox"]');
+
     const shouldScan = scan.hasSensitive
       || scan.hasLoginForm
       || scan.hasCardForm
@@ -151,7 +161,8 @@
       || scan.hasPaymentIframe
       || scan.hasAuthIframe
       || (isPaymentPageByContext() && scan.allFields.length > 0)
-      || (isAuthPageByContext() && scan.allFields.length > 0);
+      || (isAuthPageByContext() && scan.allFields.length > 0)
+      || hasAnyUserInput;
 
     if (shouldScan) {
       clearTimeout(debounceTimer);
@@ -191,6 +202,17 @@
     lastAnalysisTime = now;
 
     const scan = scanPage();
+
+    try {
+      console.log('[FraudShield][content] Sensitive field summary for page', {
+        url: effectiveUrl,
+        domain: effectiveDomain,
+        sensitiveFields: scan.sensitiveFields,
+        sensitiveTypes: [...new Set(scan.sensitiveFields.map((f) => f.sensitiveType).filter(Boolean))],
+      });
+    } catch (e) {
+      // console logging should never break analysis
+    }
     showScanningBadge();
 
     try {
@@ -201,7 +223,9 @@
         {
           type: 'ANALYZE_PAGE',
           payload: {
-            html: document.documentElement.outerHTML.slice(0, 15000),
+            // We no longer send full HTML to the model; analysis relies on
+            // structured summaries instead.
+            html: '',
             url: effectiveUrl,
             domain: effectiveDomain,
             forms: scan.forms,
@@ -227,14 +251,18 @@
           hideScanningBadge();
 
           try {
-            if (chrome.runtime.lastError) return;
+            if (chrome.runtime.lastError) {
+              // If the background script failed, just stop quietly.
+              return;
+            }
           } catch {
-            // Context may be invalidated; just stop quietly.
             return;
           }
 
           const result = response?.result;
-          if (!result) return;
+          if (!result) {
+            return;
+          }
 
           if (result.blocked) {
             showScamBlockPage(
@@ -390,15 +418,61 @@
   }
 
   function getLabel(input) {
+    // 1) Standard HTML label[for=id]
     if (input.id) {
       try {
         const label = document.querySelector(`label[for="${CSS.escape(input.id)}"]`);
-        if (label) return label.textContent.trim();
+        if (label && label.textContent) return label.textContent.trim();
       } catch (e) {}
     }
+
+    // 2) Wrapped in a <label> element
     const parentLabel = input.closest('label');
-    if (parentLabel) return parentLabel.textContent.trim();
-    return input.getAttribute('aria-label') || '';
+    if (parentLabel && parentLabel.textContent) {
+      return parentLabel.textContent.trim();
+    }
+
+    // 3) aria-label directly on the input
+    const ariaLabel = input.getAttribute('aria-label');
+    if (ariaLabel) return ariaLabel.trim();
+
+    // 4) Google Forms pattern: aria-labelledby references heading divs above input
+    try {
+      const ariaLabelledBy = input.getAttribute('aria-labelledby');
+      if (ariaLabelledBy) {
+        const ids = ariaLabelledBy.split(/\s+/).filter(Boolean);
+        const parts = [];
+        ids.forEach((id) => {
+          const el = document.getElementById(id);
+          if (el && el.textContent) {
+            parts.push(el.textContent.trim());
+          }
+        });
+        if (parts.length) {
+          return parts.join(' ').trim();
+        }
+      }
+    } catch (e) {}
+
+    // 5) Fallback: look for nearby heading / question text in container hierarchy
+    try {
+      let container =
+        input.closest('.AgroKb') || // Google Forms question block
+        input.closest('.rFrNMe') || // inner field wrapper on Forms
+        input.parentElement;
+
+      while (container) {
+        // Look at previous sibling for heading-like content
+        const prev = container.previousElementSibling;
+        if (prev && prev.textContent) {
+          const text = prev.textContent.trim();
+          if (text) return text;
+        }
+        container = container.parentElement;
+      }
+    } catch (e) {}
+
+    return '';
   }
 
   function showMobileAlertBanner(message) {
@@ -564,7 +638,7 @@
             <div style="font-size:13px;font-weight:bold;letter-spacing:0.04em;">FraudShield Alert</div>
             <div style="font-size:10px;opacity:0.55;">${flags.length} issue${flags.length !== 1 ? 's' : ''} detected</div>
           </div>
-          <button id="fs-close-overlay" style="background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);color:#F9F6EE;width:22px;height:22px;border-radius:50%;cursor:pointer;font-size:13px;line-height:1;flex-shrink:0;">×</button>
+          <button id="fs-close-overlay" style="background:transparent;border:none;color:#F9F6EE;width:28px;height:28px;border-radius:50%;cursor:pointer;font-size:18px;line-height:1;flex-shrink:0;display:flex;align-items:center;justify-content:center;">×</button>
         </div>
         <div style="padding:13px;">
           ${riskScore == null ? '' : `<div style="font-size:12px;color:#f0d2c8;margin-bottom:10px;padding:8px 10px;border:1px solid ${color}30;border-radius:8px;background:rgba(255,255,255,0.03);">Layered risk score: <strong>${escapeHtml(String(riskScore))}/100</strong>${riskLevel ? ` • ${escapeHtml(String(riskLevel).toUpperCase())}` : ''}</div>`}
