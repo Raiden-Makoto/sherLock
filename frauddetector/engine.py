@@ -66,9 +66,14 @@ async def analyze_call(sid, data):
     prompt = f"""<|im_start|>system
 You are a high-speed Fraud Detection AI. Analyze the transcript and metadata.
 
-LOGIC HIERARCHY:
-1. "HANG UP": Trigger this for confirmed scams, extortion, synthetic audio (TTS=True or Artifacts > 0.6), or when the caller mentions URLs or prepares to collect sensitive data.
-2. "CONTINUE": Safe human conversation with no actionable risk.
+GUARDRAILS (obey strictly):
+- Empty transcript, silence, or very short input (e.g. a single word like "you", "yes", "ok") is NOT enough to conclude scam. Default to CONTINUE with low risk.
+- Do NOT treat silence or minimal speech as evidence of TTS. TTS/artifacts flags are only meaningful when there is substantial spoken content to analyze.
+- Only output HANG UP when the transcript contains clear scam indicators: URLs, requests for passwords/payment/SIN, extortion language, or multiple suspicious phrases in a substantive sentence. Single common words are never by themselves scam.
+
+LOGIC:
+1. "HANG UP": Only when transcript has real content AND clear scam/extortion/URL/sensitive-data language, or strong TTS+artifacts with substantive suspicious speech.
+2. "CONTINUE": Default choice for silence, single words, short filler, or normal conversation with no concrete scam cues.
 
 OUTPUT STRICT JSON ONLY:
 {{
