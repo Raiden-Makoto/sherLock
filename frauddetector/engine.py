@@ -16,9 +16,11 @@ class Color:
     BOLD = '\033[1m'
 
 # --- 1. MODEL INITIALIZATION ---
-print(f"{Color.CYAN}[SYSTEM] LOADING QWEN 2.5 (1.5B)...{Color.RESET}")
+print(f"{Color.CYAN}[SYSTEM] LOADING QWEN 2.5 (3B)...{Color.RESET}")
 device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-model_id = "Qwen/Qwen2.5-1.5B-Instruct"
+
+# Upgraded to 3B for better reasoning and zero boolean hallucinations
+model_id = "Qwen/Qwen2.5-3B-Instruct"
 
 tokenizer = AutoTokenizer.from_pretrained(model_id)
 model = AutoModelForCausalLM.from_pretrained(
@@ -33,7 +35,6 @@ sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
 app = socketio.ASGIApp(sio)
 
 def highlight_text(text, phrases):
-    """Wraps suspicious phrases in ANSI Red for CLI display."""
     highlighted = text
     for phrase in phrases:
         if phrase and phrase in highlighted:
@@ -52,22 +53,22 @@ async def analyze_call(sid, data):
     
     print(f"\n{Color.BOLD}[NETWORK] INCOMING PAYLOAD RECEIVED{Color.RESET}")
 
+    # Smarter prompt for the 3B model
     prompt = f"""<|im_start|>system
-You are a Forensic Linguist and Fraud Detection Expert analyzing a live call.
-Analyze the transcript and audio metadata for psychological manipulation, technical anomalies, and known scam patterns.
+You are a high-speed Fraud Detection AI. Analyze the transcript and metadata for social engineering or tech support scams.
 
-CRITERIA & RED FLAGS:
-1. Authority & Power: Impersonating CRA, IRS, Amazon, Bank Fraud Dept, Police, etc.
-2. Cognitive Load: Urgency ("Immediate action required", "Act now", "Account terminated").
-3. Payment/Info Extraction: Demanding Gift cards, Bitcoin, Wire transfer, SIN, PIN, or remote access.
-4. Technical Mismatch: If 'TTS Detected' is True, it's likely a robocall. If 'Spectral Artifacts' > 0.6, it's synthetic/VOIP. Both drastically increase risk.
+RULES:
+1. Command MUST be exactly one of: "HANG UP", "USE LAPTOP", or "CONTINUE".
+2. "HANG UP": Clear scam, extortion, impersonation (CRA, IRS, Police), or high synthetic audio risk (TTS=True or Artifacts>0.6).
+3. "USE LAPTOP": Borderline risk where a URL/Website is pushed.
+4. "CONTINUE": Normal human conversation. (Note: TTS=False means it is a natural human voice).
 
-OUTPUT ONLY VALID JSON:
+OUTPUT STRICT JSON ONLY:
 {{
   "risk_percent": <int 0-100>,
-  "command": "<CONTINUE | HANG UP | USE LAPTOP>",
+  "command": "<COMMAND>",
   "reasoning": "<1-sentence forensic breakdown>",
-  "suspicious_phrases": ["<exact quote from transcript>", "<another exact quote>"]
+  "suspicious_phrases": ["<exact quote 1>", "<exact quote 2>"]
 }}
 <|im_end|>
 <|im_start|>user
@@ -93,18 +94,16 @@ OUTPUT ONLY VALID JSON:
         reasoning = res.get("reasoning", "No clear reasoning provided.")
         sus_phrases = res.get("suspicious_phrases", [])
 
-        # Format the CLI Output
-        if risk < 40:
+        if command == "CONTINUE" or risk < 40:
             status_color = Color.GREEN
             status_tag = "[SAFE]"
-        elif risk < 75:
+        elif command == "USE LAPTOP" or risk < 75:
             status_color = Color.YELLOW
             status_tag = "[WARN]"
         else:
             status_color = Color.RED
             status_tag = "[SCAM]"
 
-        # Highlight the original transcript for the terminal
         colored_transcript = highlight_text(transcript, sus_phrases)
         
         print(f"{Color.BOLD}TRANSCRIPT:{Color.RESET} {colored_transcript}")
@@ -115,15 +114,14 @@ OUTPUT ONLY VALID JSON:
         print(f"{status_color}{Color.BOLD}{status_tag} RISK: {risk}% | CMD: {command}{Color.RESET}")
         print(f"{Color.CYAN}ANALYSIS:{Color.RESET} {reasoning}")
 
-        # Emit the clean JSON object back to the client
         await sio.emit('command_response', res, to=sid)
 
     except json.JSONDecodeError:
         print(f"{Color.RED}[ERROR] PARSE FAILED. Raw Output:{Color.RESET}\n{raw_output}")
         await sio.emit('command_response', {
-            "risk_percent": 0, 
+            "risk_percent": 10, 
             "command": "CONTINUE", 
-            "reasoning": "Error parsing AI response.",
+            "reasoning": "Error parsing AI response. Proceed with some degree of caution.",
             "suspicious_phrases": []
         }, to=sid)
 

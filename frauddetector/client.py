@@ -43,7 +43,7 @@ def disconnect():
 @sio.event
 def command_response(data):
     # This is what your iPhone will receive back!
-    print(f"📥 RECEIVED JSON FROM BRAIN: {data}\n")
+    print(f"RECEIVED JSON FROM BRAIN: {data}\n")
 
 def run_tests():
     try:
