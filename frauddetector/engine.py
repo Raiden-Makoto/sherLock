@@ -3,9 +3,13 @@ import socketio # type: ignore
 import uvicorn # type: ignore
 import torch # type: ignore
 import json # type: ignore
+import logging # type: ignore
 from transformers import AutoModelForCausalLM, AutoTokenizer # type: ignore
 
-# --- ANSI COLOR CODES ---
+# --- SILENCE THE CLUTTER ---
+# This removes the "INFO: 127.0.0.1... 200 OK" logs from the terminal
+logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+
 class Color:
     RESET = '\033[0m'
     RED = '\033[91m'
@@ -16,10 +20,8 @@ class Color:
     BOLD = '\033[1m'
 
 # --- 1. MODEL INITIALIZATION ---
-print(f"{Color.CYAN}[SYSTEM] LOADING QWEN 2.5 (3B)...{Color.RESET}")
+print(f"{Color.CYAN}[SYSTEM] INITIALIZING SENTINEL BRAIN (3B)...{Color.RESET}")
 device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
-
-# Upgraded to 3B for better reasoning and zero boolean hallucinations
 model_id = "Qwen/Qwen2.5-3B-Instruct"
 
 tokenizer = AutoTokenizer.from_pretrained(model_id)
@@ -28,7 +30,7 @@ model = AutoModelForCausalLM.from_pretrained(
     torch_dtype="auto", 
     device_map=device
 )
-print(f"{Color.GREEN}[SYSTEM] ENGINE READY ON: {device.upper()}{Color.RESET}")
+print(f"{Color.GREEN}[SYSTEM] ENGINE ONLINE | DEVICE: {device.upper()} | LISTENING FOR PAYLOADS...{Color.RESET}")
 
 # --- 2. ASYNC SOCKET SERVER SETUP ---
 sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
@@ -43,25 +45,22 @@ def highlight_text(text, phrases):
 
 @sio.event
 async def connect(sid, environ):
-    print(f"\n{Color.CYAN}[NETWORK] CONNECTION ESTABLISHED: {sid}{Color.RESET}")
+    # Minimalist connection log
+    print(f"{Color.CYAN}[NETWORK] NODE CONNECTED: {sid}{Color.RESET}")
 
 @sio.event
 async def analyze_call(sid, data):
     transcript = data.get('text', '')
     is_tts = data.get('tts_detected', False)
     artifacts = data.get('artifacts', 0.0)
-    
-    print(f"\n{Color.BOLD}[NETWORK] INCOMING PAYLOAD RECEIVED{Color.RESET}")
 
-    # Smarter prompt for the 3B model
-    # REASONING PROMPT: 3B model logic with Extension Trigger
     prompt = f"""<|im_start|>system
 You are a high-speed Fraud Detection AI. Analyze the transcript and metadata.
 
 LOGIC HIERARCHY:
-1. "ACTIVATE EXTENSION": Trigger this if the caller mentions a URL, asks the user to go to a website, open a browser, or is setting the stage to collect sensitive data (e.g., "Log in now", "Verify your account on our portal").
+1. "ACTIVATE EXTENSION": Trigger this if the caller mentions a URL, asks to open a browser, or prepares to collect sensitive data.
 2. "HANG UP": Trigger this for confirmed scams, extortion, or synthetic audio (TTS=True or Artifacts > 0.6).
-3. "CONTINUE": Safe human conversation with no URLs or data collection requests.
+3. "CONTINUE": Safe human conversation with no URLs.
 
 OUTPUT STRICT JSON ONLY:
 {{
@@ -72,58 +71,51 @@ OUTPUT STRICT JSON ONLY:
 }}
 <|im_end|>
 <|im_start|>user
-[TRANSCRIPT]: "{transcript}"
-[TTS]: {is_tts}
-[ARTIFACTS]: {artifacts}
+[TRANSCRIPT]: "{transcript}" | [TTS]: {is_tts} | [ARTIFACTS]: {artifacts}
 <|im_end|>
 <|im_start|>assistant
 """
     
-    def generate():
+    async def generate():
         inputs = tokenizer(prompt, return_tensors="pt").to(device)
-        outputs = model.generate(**inputs, max_new_tokens=150, temperature=0.1)
+        outputs = await asyncio.to_thread(model.generate, **inputs, max_new_tokens=100, temperature=0.1)
         return tokenizer.decode(outputs[0], skip_special_tokens=True).split("assistant")[-1].strip()
 
-    raw_output = await asyncio.to_thread(generate)
+    raw_output = await generate()
     clean_json = raw_output.removeprefix("```json").removesuffix("```").strip()
 
     try:
         res = json.loads(clean_json)
         risk = res.get("risk_percent", 0)
         command = res.get("command", "CONTINUE")
-        reasoning = res.get("reasoning", "No clear reasoning provided.")
+        reasoning = res.get("reasoning", "")
         sus_phrases = res.get("suspicious_phrases", [])
 
-        if command == "CONTINUE" or risk < 40:
+        # UI Color Logic
+        if command == "CONTINUE":
             status_color = Color.GREEN
             status_tag = "[SAFE]"
-        elif command == "USE LAPTOP" or risk < 75:
+        elif command == "ACTIVATE EXTENSION":
             status_color = Color.YELLOW
-            status_tag = "[WARN]"
+            status_tag = "[ACTION REQUIRED]"
         else:
             status_color = Color.RED
-            status_tag = "[SCAM]"
+            status_tag = "[SCAM ALERT]"
 
-        colored_transcript = highlight_text(transcript, sus_phrases)
-        
-        print(f"{Color.BOLD}TRANSCRIPT:{Color.RESET} {colored_transcript}")
+        # CLI Display
+        print(f"\n{status_color}{Color.BOLD}{status_tag} {risk}% RISK{Color.RESET}")
+        print(f"{Color.BOLD}TRANSCRIPT:{Color.RESET} {highlight_text(transcript, sus_phrases)}")
+        print(f"{Color.CYAN}ANALYSIS:{Color.RESET} {reasoning}")
         
         if artifacts > 0.6 or is_tts:
-            print(f"{Color.MAGENTA}[METADATA ALERT] TTS: {is_tts} | Artifacts: {artifacts}{Color.RESET}")
-
-        print(f"{status_color}{Color.BOLD}{status_tag} RISK: {risk}% | CMD: {command}{Color.RESET}")
-        print(f"{Color.CYAN}ANALYSIS:{Color.RESET} {reasoning}")
+             print(f"{Color.MAGENTA}[AUDIO FLAGS] TTS: {is_tts} | ARTIFACTS: {artifacts}{Color.RESET}")
 
         await sio.emit('command_response', res, to=sid)
 
-    except json.JSONDecodeError:
-        print(f"{Color.RED}[ERROR] PARSE FAILED. Raw Output:{Color.RESET}\n{raw_output}")
-        await sio.emit('command_response', {
-            "risk_percent": 10, 
-            "command": "CONTINUE", 
-            "reasoning": "Error parsing AI response. Proceed with some degree of caution.",
-            "suspicious_phrases": []
-        }, to=sid)
+    except Exception:
+        # Silently handle parse errors to keep the CLI clean
+        await sio.emit('command_response', {"risk_percent": 0, "command": "CONTINUE", "reasoning": "Error parsing response."}, to=sid)
 
 if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port=3000)
+    # log_config=None or passing a custom config silences the startup banners
+    uvicorn.run(app, host='0.0.0.0', port=3000, log_level="warning")
