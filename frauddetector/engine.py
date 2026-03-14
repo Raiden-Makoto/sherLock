@@ -1,11 +1,22 @@
+import asyncio # type: ignore
 import socketio # type: ignore
-import eventlet # type: ignore
+import uvicorn # type: ignore
 import torch # type: ignore
+import json # type: ignore
 from transformers import AutoModelForCausalLM, AutoTokenizer # type: ignore
-import json
+
+# --- ANSI COLOR CODES ---
+class Color:
+    RESET = '\033[0m'
+    RED = '\033[91m'
+    GREEN = '\033[92m'
+    YELLOW = '\033[93m'
+    CYAN = '\033[96m'
+    MAGENTA = '\033[95m'
+    BOLD = '\033[1m'
 
 # --- 1. MODEL INITIALIZATION ---
-print("🚀 LOADING QWEN 2.5 (1.5B)...")
+print(f"{Color.CYAN}[SYSTEM] LOADING QWEN 2.5 (1.5B)...{Color.RESET}")
 device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
 model_id = "Qwen/Qwen2.5-1.5B-Instruct"
 
@@ -15,28 +26,32 @@ model = AutoModelForCausalLM.from_pretrained(
     torch_dtype="auto", 
     device_map=device
 )
-print(f"✅ ENGINE READY ON: {device.upper()}")
+print(f"{Color.GREEN}[SYSTEM] ENGINE READY ON: {device.upper()}{Color.RESET}")
 
-# --- 2. SOCKET SERVER SETUP ---
-sio = socketio.Server(cors_allowed_origins='*')
-app = socketio.WSGIApp(sio)
+# --- 2. ASYNC SOCKET SERVER SETUP ---
+sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
+app = socketio.ASGIApp(sio)
+
+def highlight_text(text, phrases):
+    """Wraps suspicious phrases in ANSI Red for CLI display."""
+    highlighted = text
+    for phrase in phrases:
+        if phrase and phrase in highlighted:
+            highlighted = highlighted.replace(phrase, f"{Color.RED}{Color.BOLD}{phrase}{Color.RESET}")
+    return highlighted
 
 @sio.event
-def connect(sid, environ):
-    print(f"\n📱 CONNECTION ESTABLISHED: {sid}")
+async def connect(sid, environ):
+    print(f"\n{Color.CYAN}[NETWORK] CONNECTION ESTABLISHED: {sid}{Color.RESET}")
 
 @sio.event
-def analyze_call(sid, data):
-    """
-    Expects JSON: { "text": str, "tts_detected": bool, "artifacts": float }
-    """
+async def analyze_call(sid, data):
     transcript = data.get('text', '')
     is_tts = data.get('tts_detected', False)
     artifacts = data.get('artifacts', 0.0)
     
-    print(f"\n📥 INCOMING PAYLOAD: {transcript[:60]}...")
+    print(f"\n{Color.BOLD}[NETWORK] INCOMING PAYLOAD RECEIVED{Color.RESET}")
 
-    # --- THE MERGED BRAIN PROMPT ---
     prompt = f"""<|im_start|>system
 You are a Forensic Linguist and Fraud Detection Expert analyzing a live call.
 Analyze the transcript and audio metadata for psychological manipulation, technical anomalies, and known scam patterns.
@@ -51,7 +66,8 @@ OUTPUT ONLY VALID JSON:
 {{
   "risk_percent": <int 0-100>,
   "command": "<CONTINUE | HANG UP | USE LAPTOP>",
-  "reasoning": "<1-sentence forensic breakdown>"
+  "reasoning": "<1-sentence forensic breakdown>",
+  "suspicious_phrases": ["<exact quote from transcript>", "<another exact quote>"]
 }}
 <|im_end|>
 <|im_start|>user
@@ -62,43 +78,54 @@ OUTPUT ONLY VALID JSON:
 <|im_start|>assistant
 """
     
-    # Generate Response
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
-    outputs = model.generate(**inputs, max_new_tokens=100, temperature=0.1)
-    raw_output = tokenizer.decode(outputs[0], skip_special_tokens=True).split("assistant")[-1].strip()
+    def generate():
+        inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        outputs = model.generate(**inputs, max_new_tokens=150, temperature=0.1)
+        return tokenizer.decode(outputs[0], skip_special_tokens=True).split("assistant")[-1].strip()
 
-    # Clean up markdown formatting if the LLM adds it
+    raw_output = await asyncio.to_thread(generate)
     clean_json = raw_output.removeprefix("```json").removesuffix("```").strip()
 
     try:
-        # Parse the JSON
         res = json.loads(clean_json)
         risk = res.get("risk_percent", 0)
         command = res.get("command", "CONTINUE")
         reasoning = res.get("reasoning", "No clear reasoning provided.")
+        sus_phrases = res.get("suspicious_phrases", [])
 
-        # CLI LOGGING (Color-coded for the demo)
+        # Format the CLI Output
         if risk < 40:
-            print(f"🟢 [SAFE] RISK: {risk}% | CMD: {command}")
+            status_color = Color.GREEN
+            status_tag = "[SAFE]"
         elif risk < 75:
-            print(f"🟡 [WARN] RISK: {risk}% | CMD: {command}")
+            status_color = Color.YELLOW
+            status_tag = "[WARN]"
         else:
-            print(f"🔴 [SCAM] RISK: {risk}% | CMD: {command}")
-        
-        print(f"🧠 ANALYSIS: {reasoning}")
+            status_color = Color.RED
+            status_tag = "[SCAM]"
 
-        # Emit the clean JSON object back over the socket
-        sio.emit('command_response', res, room=sid)
+        # Highlight the original transcript for the terminal
+        colored_transcript = highlight_text(transcript, sus_phrases)
+        
+        print(f"{Color.BOLD}TRANSCRIPT:{Color.RESET} {colored_transcript}")
+        
+        if artifacts > 0.6 or is_tts:
+            print(f"{Color.MAGENTA}[METADATA ALERT] TTS: {is_tts} | Artifacts: {artifacts}{Color.RESET}")
+
+        print(f"{status_color}{Color.BOLD}{status_tag} RISK: {risk}% | CMD: {command}{Color.RESET}")
+        print(f"{Color.CYAN}ANALYSIS:{Color.RESET} {reasoning}")
+
+        # Emit the clean JSON object back to the client
+        await sio.emit('command_response', res, to=sid)
 
     except json.JSONDecodeError:
-        print(f"⚠️ PARSE ERROR. Raw LLM Output: {raw_output}")
-        # Fallback payload so the system doesn't crash
-        sio.emit('command_response', {
+        print(f"{Color.RED}[ERROR] PARSE FAILED. Raw Output:{Color.RESET}\n{raw_output}")
+        await sio.emit('command_response', {
             "risk_percent": 0, 
             "command": "CONTINUE", 
-            "reasoning": "Error parsing AI response."
-        }, room=sid)
+            "reasoning": "Error parsing AI response.",
+            "suspicious_phrases": []
+        }, to=sid)
 
 if __name__ == '__main__':
-    # Running on port 3000
-    eventlet.wsgi.server(eventlet.listen(('0.0.0.0', 3000)), app)
+    uvicorn.run(app, host='0.0.0.0', port=3000)
