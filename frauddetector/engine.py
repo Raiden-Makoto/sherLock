@@ -6,7 +6,9 @@ import torch # type: ignore
 import json # type: ignore
 import logging # type: ignore
 from transformers import AutoModelForCausalLM, AutoTokenizer # type: ignore
-# --- SILENCE CLUTTER ---
+
+# --- SILENCE THE CLUTTER ---
+# This removes the "INFO: 127.0.0.1... 200 OK" logs from the terminal
 logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 class Color:
@@ -18,32 +20,44 @@ class Color:
     MAGENTA = '\033[95m'
     BOLD = '\033[1m'
 
-# --- 1. NOTIFICATION LOGIC ---
+
 def trigger_system_alert(command, risk, reasoning):
     """Fires a macOS notification and an audible voice alert."""
-    title = "SENTINEL: " + command
+    title = "FRAUD DETECTED: " + command
     message = f"Risk: {risk}% | {reasoning}"
-    
-    # AppleScript for the visual pop-up
     os.system(f'osascript -e \'display notification "{message}" with title "{title}" sound name "Basso"\'')
-    
-    # Audible alert if it's a high-risk command
     if command in ["HANG UP", "ACTIVATE EXTENSION"]:
-        # The 'say' command speaks through the system speakers
         os.system(f'say "Alert. {command}. {reasoning}" &')
 
-# --- 2. MODEL INITIALIZATION ---
-print(f"{Color.CYAN}[SYSTEM] LOADING QWEN 2.5 (3B) ON MPS...{Color.RESET}")
-device = "mps" if torch.backends.mps.is_available() else "cpu"
+
+# --- 1. MODEL INITIALIZATION ---
+print(f"{Color.CYAN}[SYSTEM] INITIALIZING SENTINEL BRAIN (3B)...{Color.RESET}")
+device = "mps" if torch.backends.mps.is_available() else "cuda" if torch.cuda.is_available() else "cpu"
 model_id = "Qwen/Qwen2.5-3B-Instruct"
 
 tokenizer = AutoTokenizer.from_pretrained(model_id)
-model = AutoModelForCausalLM.from_pretrained(model_id, torch_dtype="auto", device_map=device)
-print(f"{Color.GREEN}[SYSTEM] ENGINE ONLINE & READY{Color.RESET}")
+model = AutoModelForCausalLM.from_pretrained(
+    model_id, 
+    torch_dtype="auto", 
+    device_map=device
+)
+print(f"{Color.GREEN}[SYSTEM] ENGINE ONLINE | DEVICE: {device.upper()} | LISTENING FOR PAYLOADS...{Color.RESET}")
 
-# --- 3. SOCKET SERVER ---
+# --- 2. ASYNC SOCKET SERVER SETUP ---
 sio = socketio.AsyncServer(async_mode='asgi', cors_allowed_origins='*')
 app = socketio.ASGIApp(sio)
+
+def highlight_text(text, phrases):
+    highlighted = text
+    for phrase in phrases:
+        if phrase and phrase in highlighted:
+            highlighted = highlighted.replace(phrase, f"{Color.RED}{Color.BOLD}{phrase}{Color.RESET}")
+    return highlighted
+
+@sio.event
+async def connect(sid, environ):
+    # Minimalist connection log
+    print(f"{Color.CYAN}[NETWORK] NODE CONNECTED: {sid}{Color.RESET}")
 
 @sio.event
 async def analyze_call(sid, data):
@@ -52,12 +66,20 @@ async def analyze_call(sid, data):
     artifacts = data.get('artifacts', 0.0)
 
     prompt = f"""<|im_start|>system
-You are a Fraud Detection AI. Analyze the transcript and metadata.
-COMMANDS:
-- "ACTIVATE EXTENSION": URL mentioned or data collection starting.
-- "HANG UP": Confirmed scam, threats, or high synthetic audio risk.
-- "CONTINUE": Safe human conversation.
-OUTPUT STRICT JSON ONLY.
+You are a high-speed Fraud Detection AI. Analyze the transcript and metadata.
+
+LOGIC HIERARCHY:
+1. "ACTIVATE EXTENSION": Trigger this if the caller mentions a URL, asks to open a browser, or prepares to collect sensitive data.
+2. "HANG UP": Trigger this for confirmed scams, extortion, or synthetic audio (TTS=True or Artifacts > 0.6).
+3. "CONTINUE": Safe human conversation with no URLs.
+
+OUTPUT STRICT JSON ONLY:
+{{
+  "risk_percent": <int 0-100>,
+  "command": "<ACTIVATE EXTENSION | HANG UP | CONTINUE>",
+  "reasoning": "<1-sentence forensic breakdown>",
+  "suspicious_phrases": ["<exact quote 1>", "<exact quote 2>"]
+}}
 <|im_end|>
 <|im_start|>user
 [TRANSCRIPT]: "{transcript}" | [TTS]: {is_tts} | [ARTIFACTS]: {artifacts}
@@ -65,29 +87,49 @@ OUTPUT STRICT JSON ONLY.
 <|im_start|>assistant
 """
     
-    inputs = tokenizer(prompt, return_tensors="pt").to(device)
-    outputs = await asyncio.to_thread(model.generate, **inputs, max_new_tokens=100, temperature=0.1)
-    raw_output = tokenizer.decode(outputs[0], skip_special_tokens=True).split("assistant")[-1].strip()
+    async def generate():
+        inputs = tokenizer(prompt, return_tensors="pt").to(device)
+        outputs = await asyncio.to_thread(model.generate, **inputs, max_new_tokens=100, temperature=0.1)
+        return tokenizer.decode(outputs[0], skip_special_tokens=True).split("assistant")[-1].strip()
+
+    raw_output = await generate()
+    clean_json = raw_output.removeprefix("```json").removesuffix("```").strip()
 
     try:
-        res = json.loads(raw_output.removeprefix("```json").removesuffix("```").strip())
-        cmd = res['command']
-        risk = res['risk_percent']
-        reason = res['reasoning']
+        res = json.loads(clean_json)
+        risk = res.get("risk_percent", 0)
+        command = res.get("command", "CONTINUE")
+        reasoning = res.get("reasoning", "")
+        sus_phrases = res.get("suspicious_phrases", [])
 
-        # 1. Print to Terminal (for the demo)
-        status = f"{Color.RED}[SCAM]" if cmd == "HANG UP" else f"{Color.YELLOW}[ACTION]" if cmd == "ACTIVATE EXTENSION" else f"{Color.GREEN}[SAFE]"
-        print(f"\n{status} {risk}% RISK | {reason}{Color.RESET}")
+        # UI Color Logic
+        if command == "CONTINUE":
+            status_color = Color.GREEN
+            status_tag = "[SAFE]"
+        elif command == "ACTIVATE EXTENSION":
+            status_color = Color.YELLOW
+            status_tag = "[ACTION REQUIRED]"
+        else:
+            status_color = Color.RED
+            status_tag = "[SCAM ALERT]"
 
-        # 2. Trigger System Alert if it's not a safe 'CONTINUE'
-        if cmd != "CONTINUE":
-            trigger_system_alert(cmd, risk, reason)
+        # CLI Display
+        print(f"\n{status_color}{Color.BOLD}{status_tag} {risk}% RISK{Color.RESET}")
+        print(f"{Color.BOLD}TRANSCRIPT:{Color.RESET} {highlight_text(transcript, sus_phrases)}")
+        print(f"{Color.CYAN}ANALYSIS:{Color.RESET} {reasoning}")
+        
+        if artifacts > 0.6 or is_tts:
+             print(f"{Color.MAGENTA}[AUDIO FLAGS] TTS: {is_tts} | ARTIFACTS: {artifacts}{Color.RESET}")
 
-        # 3. Emit back to iPhone
+        if command != "CONTINUE":
+            trigger_system_alert(command, risk, reasoning)
+
         await sio.emit('command_response', res, to=sid)
 
-    except:
-        pass
+    except Exception:
+        # Silently handle parse errors to keep the CLI clean
+        await sio.emit('command_response', {"risk_percent": 0, "command": "CONTINUE", "reasoning": "Error parsing response."}, to=sid)
 
 if __name__ == '__main__':
-    uvicorn.run(app, host='0.0.0.0', port=3000, log_level="error")
+    # log_config=None or passing a custom config silences the startup banners
+    uvicorn.run(app, host='0.0.0.0', port=3000, log_level="warning")
