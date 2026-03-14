@@ -1,2 +1,2 @@
 # GenAIFraud
-GenAI Fraud Etc
+Fraud is bad, pls don't commit fraud
