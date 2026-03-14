@@ -228,6 +228,20 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
   const flags = [];
   const riskBreakdown = [];
 
+  try {
+    console.log('[FraudShield][bg] Received analysis payload', {
+      url,
+      domain,
+      summary: {
+        totalFields: inputSummary.totalFields,
+        sensitiveCount: inputSummary.sensitiveCount,
+        sensitiveTypes: inputSummary.sensitiveTypes,
+      },
+    });
+  } catch (e) {
+    // logging only
+  }
+
   // Pass 1: cheap URL-only analysis before HTML-based checks.
   try {
     const urlObj = new URL(url);
@@ -287,6 +301,16 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
         inputSummary,
         forms,
       });
+
+      try {
+        console.log('[FraudShield][bg] LLM content analysis result', {
+          url,
+          domain,
+          result: contentResult,
+        });
+      } catch (e) {
+        // logging only
+      }
 
       if (contentResult?.flagged) {
         flags.push({

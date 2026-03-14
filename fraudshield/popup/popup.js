@@ -65,9 +65,7 @@ function renderState(state) {
   updateMobileSection(mobileAlert);
 
   // Status bar
-  if (status === 'NO_API_KEY') {
-    setStatus('scanning', 'API key needed — open Settings ⚙');
-  } else if (allFlags.length === 0) {
+  if (allFlags.length === 0) {
     if (status === 'ANALYZED') {
       setStatus('safe', 'Scanned — no threats found');
     } else if (status === 'loading') {
@@ -89,8 +87,6 @@ function renderState(state) {
   if (lastAnalyzed) {
     const diff = Math.round((Date.now() - lastAnalyzed) / 1000);
     actEl.textContent = `Last scan: ${diff < 60 ? diff + 's ago' : Math.round(diff / 60) + 'm ago'} · ${allFlags.length} flag(s)`;
-  } else if (status === 'NO_API_KEY') {
-    actEl.textContent = 'Add a Groq API key in Settings to enable scanning.';
   } else {
     actEl.textContent = 'Not scanned — no sensitive inputs found on this page. Use "Scan This Page" to force a check.';
   }
@@ -241,10 +237,7 @@ function setupListeners() {
 
 // ─── Settings ──────────────────────────────────────────────────────────────────
 function loadSettings() {
-  chrome.storage.local.get(['groq_api_key', 'mobile_relay_url', 'pair_code'], (storage) => {
-    if (storage.groq_api_key) {
-      document.getElementById('apiKeyInput').value = storage.groq_api_key;
-    }
+  chrome.storage.local.get(['mobile_relay_url', 'pair_code'], (storage) => {
     if (storage.mobile_relay_url) {
       document.getElementById('relayUrlInput').value = storage.mobile_relay_url;
     }
@@ -256,12 +249,10 @@ function loadSettings() {
 }
 
 function saveSettings() {
-  const apiKey = document.getElementById('apiKeyInput').value.trim();
   const relayUrl = document.getElementById('relayUrlInput').value.trim().replace(/\/$/, '');
   const pairCode = document.getElementById('pairCodeInput').value.trim();
 
   const settings = {};
-  if (apiKey) settings.groq_api_key = apiKey;
   if (relayUrl) settings.mobile_relay_url = relayUrl;
   if (pairCode) settings.pair_code = pairCode;
 

@@ -1,8 +1,33 @@
 // FraudShield — AI Analyzer
 // Using an OpenAI-compatible endpoint via fetch()
 
-const API_URL = "https://api.groq.com/openai/v1/chat/completions";
-const MODEL = "llama-3.3-70b-versatile";
+const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODEL = "llama-3.3-70b-versatile";
+const OPENAI_API_URL = "https://api.openai.com/v1/chat/completions";
+const OPENAI_MODEL = "gpt-4.1-mini";
+
+let cachedConfig = null;
+
+async function getConfig() {
+  if (cachedConfig) return cachedConfig;
+
+  try {
+    const url = chrome.runtime.getURL('config.json');
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      console.debug("[FraudShield] config.json not found or not readable; using empty config.");
+      cachedConfig = {};
+      return cachedConfig;
+    }
+    const raw = await resp.json();
+    cachedConfig = raw || {};
+    return cachedConfig;
+  } catch (err) {
+    console.debug("[FraudShield] Failed to load config.json:", err && err.message ? err.message : err);
+    cachedConfig = {};
+    return cachedConfig;
+  }
+}
 
 // ─── URL-Only Analysis (Pass 1 — fast, no HTML needed) ───────────────────────
 export async function analyzeURL({ url, hostname, pathname }) {
@@ -122,35 +147,43 @@ async function callModel(prompt) {
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    // Read Groq API key from extension settings (stored by popup under "groq_api_key").
-    let apiKey = null;
-    try {
-      const stored = await chrome.storage.local.get(['groq_api_key']);
-      apiKey = stored?.groq_api_key || null;
-    } catch (storageErr) {
-      console.debug("[FraudShield] Failed to read Groq API key from storage:", storageErr && storageErr.message ? storageErr.message : storageErr);
+    const config = await getConfig();
+    const provider = (config.provider || 'openai').toLowerCase();
+
+    let apiKey;
+    let apiUrl;
+    let model;
+
+    if (provider === 'groq') {
+      apiKey = config.groq_api_key || null;
+      apiUrl = config.groq_api_url || GROQ_API_URL;
+      model = config.groq_model || GROQ_MODEL;
+    } else {
+      apiKey = config.openai_api_key || null;
+      apiUrl = config.openai_api_url || OPENAI_API_URL;
+      model = config.openai_model || OPENAI_MODEL;
     }
 
     if (!apiKey) {
-      console.debug("[FraudShield] No Groq API key configured; skipping remote analysis and treating as safe.");
+      console.debug("[FraudShield] No API key configured in config.json; skipping remote analysis and treating as safe.");
       return JSON.stringify({
         flagged: false,
         severity: "safe",
         title: null,
         description: null,
         details: null,
-        legitimacyAssessment: "No Groq API key configured; skipping AI analysis.",
+        legitimacyAssessment: "No API key configured; skipping AI analysis.",
       });
     }
 
-    const response = await fetch(API_URL, {
+    const response = await fetch(apiUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         "Authorization": `Bearer ${apiKey}`,
       },
       body: JSON.stringify({
-        model: MODEL,
+        model,
         messages: [
           {
             role: "system",
