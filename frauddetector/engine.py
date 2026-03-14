@@ -54,19 +54,19 @@ async def analyze_call(sid, data):
     print(f"\n{Color.BOLD}[NETWORK] INCOMING PAYLOAD RECEIVED{Color.RESET}")
 
     # Smarter prompt for the 3B model
+    # REASONING PROMPT: 3B model logic with Extension Trigger
     prompt = f"""<|im_start|>system
-You are a high-speed Fraud Detection AI. Analyze the transcript and metadata for social engineering or tech support scams.
+You are a high-speed Fraud Detection AI. Analyze the transcript and metadata.
 
-RULES:
-1. Command MUST be exactly one of: "HANG UP", "USE LAPTOP", or "CONTINUE".
-2. "HANG UP": Clear scam, extortion, impersonation (CRA, IRS, Police), or high synthetic audio risk (TTS=True or Artifacts>0.6).
-3. "USE LAPTOP": Borderline risk where a URL/Website is pushed.
-4. "CONTINUE": Normal human conversation. (Note: TTS=False means it is a natural human voice).
+LOGIC HIERARCHY:
+1. "ACTIVATE EXTENSION": Trigger this if the caller mentions a URL, asks the user to go to a website, open a browser, or is setting the stage to collect sensitive data (e.g., "Log in now", "Verify your account on our portal").
+2. "HANG UP": Trigger this for confirmed scams, extortion, or synthetic audio (TTS=True or Artifacts > 0.6).
+3. "CONTINUE": Safe human conversation with no URLs or data collection requests.
 
 OUTPUT STRICT JSON ONLY:
 {{
   "risk_percent": <int 0-100>,
-  "command": "<COMMAND>",
+  "command": "<ACTIVATE EXTENSION | HANG UP | CONTINUE>",
   "reasoning": "<1-sentence forensic breakdown>",
   "suspicious_phrases": ["<exact quote 1>", "<exact quote 2>"]
 }}
