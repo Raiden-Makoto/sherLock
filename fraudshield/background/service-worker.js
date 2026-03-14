@@ -5,7 +5,6 @@ import { analyzeURL, analyzePageWithAI, detectFakeSite } from './ai-analyzer.js'
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const MOBILE_RELAY_URL_KEY = 'mobile_relay_url';
-const API_KEY_STORAGE_KEY = 'groq_api_key'; // kept for backward compatibility with existing popup/settings UI
 const PAIR_CODE_KEY = 'pair_code';
 
 // Layered scoring config
@@ -33,6 +32,27 @@ const THRESHOLD = {
   DANGER: 65,
   BLOCK: 85,
 };
+
+// Major financial institutions that are generally safe when collecting credentials
+// or card details on their own domains. We down-weight risk on these to avoid false positives.
+const SAFE_FINANCIAL_DOMAINS = [
+  'chase.com',
+  'secure.chase.com',
+  'bankofamerica.com',
+  'www.bankofamerica.com',
+  'wellsfargo.com',
+  'www.wellsfargo.com',
+  'td.com',
+  'tdbank.com',
+  'scotiabank.com',
+  'rbc.com',
+  'bmo.com',
+  'cibc.com',
+  'capitalone.com',
+  'americanexpress.com',
+  'citibank.com',
+  'hsbc.com',
+];
 
 // Flag types
 export const FLAG = {
@@ -73,11 +93,17 @@ async function pollMobileRelay() {
 
     if (!relayUrl || !pairCode) return;
 
+    const timeoutMs = 4000;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
     const response = await fetch(`${relayUrl}/poll?code=${pairCode}`, {
       method: 'GET',
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(4000),
+      signal: controller.signal,
     });
+
+    clearTimeout(timeoutId);
 
     if (!response.ok) return;
 
@@ -196,11 +222,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 async function handlePageAnalysis(tabId, payload, tabUrl) {
   if (!tabId) return;
 
-  // Kept so existing popup flows that require a key don't break, even though GPT-OSS server may not need one.
-  const storage = await chrome.storage.local.get([API_KEY_STORAGE_KEY]);
-  const apiKey = storage[API_KEY_STORAGE_KEY];
-  void apiKey;
-
   const { html = '', url = '', forms = [], inputSummary = {}, domain = '' } = payload || {};
   const flags = [];
   const riskBreakdown = [];
@@ -226,6 +247,33 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
     }
   } catch (err) {
     console.error('[FraudShield] URL analysis error:', err);
+  }
+
+  // Heuristic: third-party form host (e.g. Google Forms) asking directly for
+  // clearly sensitive data in the visible text (credit cards, passwords, bank info, etc.).
+  // This does not rely on input attributes and helps when fields are generic text boxes.
+  try {
+    const host = (domain || '').toLowerCase();
+    const isThirdPartyFormHost =
+      /(^|\.)docs\.google\.com$/.test(host) ||
+      /(^|\.)forms\.gle$/.test(host);
+
+    if (isThirdPartyFormHost) {
+      const snippet = (html || '').slice(0, 12000).toLowerCase();
+      const sensitiveTextPattern = /(credit\s*card|card\s*number|cvv|cvc|security\s*code|expiry\s*date|expiration\s*date|bank\s*account|routing\s*number|sort\s*code|iban|swift|ssn|social\s*security|tax\s*id|password|passcode|otp|one[-\s]?time\s*code)/i;
+      if (sensitiveTextPattern.test(snippet)) {
+        flags.push({
+          type: FLAG.CONTENT_MISMATCH,
+          severity: SEVERITY.DANGER,
+          title: 'Sensitive data requested via generic form',
+          description: 'This third-party form (e.g., Google Forms) is asking for passwords or financial details, which is a common scam pattern.',
+          details: 'Generic form hosts like Google Forms should not collect card numbers, bank logins, or passwords for other services.',
+          timestamp: Date.now(),
+        });
+      }
+    }
+  } catch (err) {
+    console.debug('[FraudShield] Third-party form heuristic failed:', err && err.message ? err.message : err);
   }
 
   if (forms.length > 0 && inputSummary) {
@@ -366,6 +414,37 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
   if (/checkout|payment|billing|pay/i.test(urlText)) add(SCORE.PAYMENT_CONTEXT, 'Payment context', 'URL/path suggests a payment or billing flow.');
   if (/login|signin|verify|account|auth/i.test(urlText)) add(SCORE.AUTH_CONTEXT, 'Authentication context', 'URL/path suggests login or account verification.');
   if ((forms || []).length >= 3) add(4, 'Multiple forms', 'Multiple forms on the page increase complexity/risk.');
+
+  // Extra risk for third-party form hosts (e.g. Google Forms) collecting sensitive data.
+  // These are often used in scams to collect credentials or banking details via generic survey/collection tools.
+  const host = (domain || '').toLowerCase();
+  const isThirdPartyFormHost =
+    /(^|\.)docs\.google\.com$/.test(host) ||
+    /(^|\.)forms\.gle$/.test(host);
+
+  if (isThirdPartyFormHost && sensitiveCount > 0) {
+    add(
+      12,
+      'Third-party form collecting sensitive data',
+      'A generic form host (e.g., Google Forms) is asking for sensitive information, which is often used in scam campaigns.'
+    );
+  }
+
+  // Reduce false positives on major, well-known banking domains when there are no
+  // explicit URL/fake-site/mobile-alert flags (only structural/sensitivity signals).
+  const hostForTrust = host;
+  const isTrustedBankDomain = SAFE_FINANCIAL_DOMAINS.includes(hostForTrust);
+  const hasExplicitHighRiskFlag = (flags || []).some((flag) =>
+    flag.type === FLAG.URL_RISK ||
+    flag.type === FLAG.FAKE_SITE ||
+    flag.type === FLAG.MOBILE_ALERT
+  );
+
+  if (isTrustedBankDomain && !hasExplicitHighRiskFlag) {
+    // Down-weight the score so ordinary login/checkout flows on official domains
+    // do not show as warnings based solely on form structure.
+    score = Math.max(0, Math.min(100, score - 20));
+  }
 
   score = Math.max(0, Math.min(100, score));
   const level = score >= THRESHOLD.DANGER ? SEVERITY.DANGER : score >= THRESHOLD.WARNING ? SEVERITY.WARNING : SEVERITY.SAFE;

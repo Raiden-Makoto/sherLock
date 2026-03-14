@@ -193,46 +193,71 @@
     const scan = scanPage();
     showScanningBadge();
 
-    chrome.runtime.sendMessage({
-      type: 'ANALYZE_PAGE',
-      payload: {
-        html: document.documentElement.outerHTML.slice(0, 15000),
-        url: effectiveUrl,
-        domain: effectiveDomain,
-        forms: scan.forms,
-        inputSummary: {
-          sensitiveFields: scan.sensitiveFields,
-          totalFields: scan.allFields.length,
-          sensitiveCount: scan.sensitiveFields.length,
-          sensitiveTypes: [...new Set(scan.sensitiveFields.map((f) => f.sensitiveType).filter(Boolean))],
-          hasSensitiveInputs: scan.hasSensitive,
-          hasLoginForm: scan.hasLoginForm,
-          hasCardForm: scan.hasCardForm,
-          hasCredentialForm: scan.hasCredentialForm,
-          hasUsernameOnlyForm: scan.hasUsernameOnlyForm,
-          hasCardLikeForm: scan.hasCardLikeForm,
-          hasPaymentIframe: scan.hasPaymentIframe,
-          hasAuthIframe: scan.hasAuthIframe,
-          iframeSignals: scan.iframeSignals,
+    try {
+      // Wrap sendMessage to avoid "Extension context invalidated" errors when the
+      // extension is reloaded or the page is in the middle of navigation (common
+      // on SPA-style hosts like Google Forms).
+      chrome.runtime.sendMessage(
+        {
+          type: 'ANALYZE_PAGE',
+          payload: {
+            html: document.documentElement.outerHTML.slice(0, 15000),
+            url: effectiveUrl,
+            domain: effectiveDomain,
+            forms: scan.forms,
+            inputSummary: {
+              sensitiveFields: scan.sensitiveFields,
+              totalFields: scan.allFields.length,
+              sensitiveCount: scan.sensitiveFields.length,
+              sensitiveTypes: [...new Set(scan.sensitiveFields.map((f) => f.sensitiveType).filter(Boolean))],
+              hasSensitiveInputs: scan.hasSensitive,
+              hasLoginForm: scan.hasLoginForm,
+              hasCardForm: scan.hasCardForm,
+              hasCredentialForm: scan.hasCredentialForm,
+              hasUsernameOnlyForm: scan.hasUsernameOnlyForm,
+              hasCardLikeForm: scan.hasCardLikeForm,
+              hasPaymentIframe: scan.hasPaymentIframe,
+              hasAuthIframe: scan.hasAuthIframe,
+              iframeSignals: scan.iframeSignals,
+            },
+          },
         },
-      },
-    }, (response) => {
+        (response) => {
+          analysisInProgress = false;
+          hideScanningBadge();
+
+          try {
+            if (chrome.runtime.lastError) return;
+          } catch {
+            // Context may be invalidated; just stop quietly.
+            return;
+          }
+
+          const result = response?.result;
+          if (!result) return;
+
+          if (result.blocked) {
+            showScamBlockPage(
+              result.flags || [],
+              result.blockMessage,
+              result.blockTitle,
+              result.riskScore,
+              result.riskLevel,
+              result.riskBreakdown || []
+            );
+            return;
+          }
+
+          if (result.flags?.length > 0) {
+            showFlagOverlay(result.flags, result.riskScore, result.riskLevel);
+          }
+        }
+      );
+    } catch (e) {
+      // If the extension context is invalidated mid-call, fail gracefully.
       analysisInProgress = false;
       hideScanningBadge();
-      if (chrome.runtime.lastError) return;
-
-      const result = response?.result;
-      if (!result) return;
-
-      if (result.blocked) {
-        showScamBlockPage(result.flags || [], result.blockMessage, result.blockTitle, result.riskScore, result.riskLevel, result.riskBreakdown || []);
-        return;
-      }
-
-      if (result.flags?.length > 0) {
-        showFlagOverlay(result.flags, result.riskScore, result.riskLevel);
-      }
-    });
+    }
   }
 
   function scanPage() {

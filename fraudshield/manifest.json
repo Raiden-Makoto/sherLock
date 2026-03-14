@@ -12,9 +12,9 @@
     "scripting"
   ],
   "host_permissions": [
-    "<all_urls>",
-    "https://api.groq.com/*"
-  ],
+  "<all_urls>",
+  "https://shift-herein-opinion-banner.trycloudflare.com/*"
+],
   "background": {
     "service_worker": "background/service-worker.js",
     "type": "module"

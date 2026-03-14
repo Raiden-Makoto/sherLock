@@ -1,19 +1,11 @@
 // FraudShield — AI Analyzer
-// Using GPT-OSS-120B hosted OpenAI-compatible endpoint
+// Using an OpenAI-compatible endpoint via fetch()
 
-import OpenAI from "openai";
-
-const MODEL = "openai/gpt-oss-120b";
-
-const client = new OpenAI({
-  baseURL: "https://shift-herein-opinion-banner.trycloudflare.com/v1",
-  apiKey: "EMPTY", // not required but OpenAI SDK expects a value
-});
-
+const API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const MODEL = "llama-3.3-70b-versatile";
 
 // ─── URL-Only Analysis (Pass 1 — fast, no HTML needed) ───────────────────────
 export async function analyzeURL({ url, hostname, pathname }) {
-
   const prompt = `You are a URL and domain fraud detection system. Analyze this URL for signs of phishing, spoofing, or scam patterns. This check happens BEFORE the page loads, based only on the URL.
 
 URL: ${url}
@@ -21,92 +13,99 @@ HOSTNAME: ${hostname}
 PATH: ${pathname}
 
 Check for:
-1. Brand spoofing in the domain
-2. Suspicious TLD combos
-3. Subdomain abuse
-4. Excessive hyphens or numbers replacing letters
-5. Known phishing path patterns
-6. IP addresses used as domain
-7. Legitimate financial domains should NOT be flagged
+1. Brand spoofing in the domain: Does it look like a known financial brand but misspelled or altered? (e.g. "paypa1.com", "secure-paypal-login.net", "bankofamerica-secure.com", "chasebank-verify.com")
+2. Suspicious TLD combos: Legitimate bank domains use .com/.gov/.ca — not .xyz, .tk, .top, .club, .info for financial services
+3. Subdomain abuse: Is a brand name used as a subdomain of an unrelated domain? (e.g. "paypal.com.evil.net")
+4. Excessive hyphens or numbers replacing letters (0 for o, 1 for l, etc.)
+5. Known phishing path patterns: /login, /verify, /confirm, /secure, /update-account combined with a suspicious domain
+6. IP addresses used as domain (direct IP access to financial-looking paths)
+7. Legitimate major financial domains should NOT be flagged: chase.com, paypal.com, bankofamerica.com, wellsfargo.com, tdbank.com, scotiabank.com, rbc.com, bmo.com, cibc.com, etc.
 
-Respond ONLY with JSON:
+Return STRICT JSON only. Do not include markdown or extra text:
 {
   "flagged": boolean,
   "severity": "safe" | "warning" | "danger",
-  "spoofedBrand": "brand name or null",
-  "title": "short title",
-  "description": "one sentence",
-  "details": "specific indicators"
+  "spoofedBrand": "brand name if spoofed, else null",
+  "title": "short title if flagged, else null",
+  "description": "one sentence if flagged, else null",
+  "details": "specific URL indicators that are suspicious, or null if safe"
 }`;
 
   const response = await callModel(prompt);
   return parseJSON(response);
 }
 
-
-
 // ─── Content / Input Mismatch Analysis ───────────────────────────────────────
 export async function analyzePageWithAI({ html, url, domain, inputSummary, forms }) {
-
-  const prompt = `You are a financial fraud detection system.
+  const prompt = `You are a financial fraud detection system. Analyze the following webpage and determine if there is a mismatch between what the website claims to be and what data it is collecting.
 
 WEBSITE URL: ${url}
 DOMAIN: ${domain}
 
-STRUCTURAL FORM SIGNALS:
-Login form: ${inputSummary.hasLoginForm || false}
-Credential form: ${inputSummary.hasCredentialForm || false}
-Card form: ${inputSummary.hasCardForm || false}
+STRUCTURAL FORM SIGNALS (detected by field type, not name — reliable even if names are obfuscated):
+- Has login form (password field present): ${inputSummary.hasLoginForm || false}
+- Has credential form (username + password): ${inputSummary.hasCredentialForm || false}
+- Has card payment form (cc-* autocomplete): ${inputSummary.hasCardForm || false}
 
-INPUT FIELDS:
+INPUT FIELDS FOUND ON PAGE:
 ${JSON.stringify(inputSummary, null, 2)}
 
 FORM DETAILS:
 ${JSON.stringify(forms, null, 2)}
 
-PAGE HTML (first part):
+PAGE HTML SNIPPET (first 6000 chars):
 ${html}
 
-Determine if sensitive data collection is legitimate.
+Your task:
+1. Based on the structural signals above, identify what type of sensitive information is being collected (login credentials, credit card, banking info, government ID, tax ID, crypto wallet seed phrase, etc.).
+2. Determine whether this domain is a legitimate and appropriate place to collect that type of information.
+   - Be especially strict for generic or third-party hosting domains such as Google Forms (docs.google.com, forms.gle), survey tools, document sharing platforms, and generic link shorteners. These should almost never collect banking details, passwords for other sites, 2FA/OTP codes, card numbers, government IDs, or tax IDs.
+   - Example: A Google Form asking for bank logins, card numbers, SSNs, or 2FA codes should be treated as highly suspicious and likely fraudulent.
+3. Flag if sensitive data is being collected on a suspicious, mismatched, or non-authoritative domain, even if the form visually looks professional or branded.
+4. Legitimate major sites collecting login credentials on their own domain (e.g., bank login page on the bank's official domain) should NOT be flagged.
 
-Respond ONLY with JSON:
+Return STRICT JSON only. Do not include markdown or extra text:
 {
   "flagged": boolean,
   "severity": "safe" | "warning" | "danger",
-  "dataTypesDetected": [],
-  "title": "short title",
-  "description": "one sentence",
-  "details": "why suspicious",
-  "legitimacyAssessment": "brief explanation"
+  "dataTypesDetected": ["list of sensitive data types found"],
+  "title": "short title if flagged, else null",
+  "description": "one sentence explanation if flagged, else null",
+  "details": "detailed explanation of why this is suspicious, or null if safe",
+  "legitimacyAssessment": "brief assessment of whether this domain is appropriate for the data being collected"
 }`;
 
   const response = await callModel(prompt);
   return parseJSON(response);
 }
 
-
-
-// ─── Fake Site Detection ─────────────────────────────────────────────────────
+// ─── Fake Site Detection ──────────────────────────────────────────────────────
 export async function detectFakeSite({ url, domain, html }) {
+  const prompt = `You are a phishing and fake website detection system. Analyze this website and determine if it is a spoofed, fake, or phishing version of a legitimate website.
 
-  const prompt = `You are a phishing and fake website detection system.
-
-URL: ${url}
+WEBSITE URL: ${url}
 DOMAIN: ${domain}
 
-HTML SNIPPET:
+PAGE HTML SNIPPET:
 ${html}
 
-Detect spoofing or impersonation.
+Check for:
+1. Domain spoofing
+2. Subdomain tricks
+3. Visual cloning
+4. Homograph attacks
+5. URL path tricks
+6. Mismatch between displayed branding in HTML and actual domain
+7. Presence of login forms or financial forms on suspicious domains impersonating trusted brands
 
-Respond ONLY with JSON:
+Return STRICT JSON only. Do not include markdown or extra text:
 {
   "flagged": boolean,
   "severity": "safe" | "warning" | "danger",
-  "spoofedBrand": "brand or null",
-  "title": "short title",
-  "description": "one sentence",
-  "details": "technical indicators",
+  "spoofedBrand": "name of brand being spoofed, or null",
+  "title": "short title if flagged, else null",
+  "description": "one sentence explanation if flagged, else null",
+  "details": "detailed technical explanation of spoofing indicators found, or null if safe",
   "confidence": "low" | "medium" | "high"
 }`;
 
@@ -114,33 +113,85 @@ Respond ONLY with JSON:
   return parseJSON(response);
 }
 
-
-
 // ─── Model Call ──────────────────────────────────────────────────────────────
 async function callModel(prompt) {
+  // Network / model failures should NEVER break the extension.
+  // If anything goes wrong (including timeouts), we fall back to a "safe" result.
+  const timeoutMs = 20000;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
-  const completion = await client.chat.completions.create({
-    model: MODEL,
-    messages: [
-      {
-        role: "system",
-        content: "You are a cybersecurity fraud detection AI."
+  try {
+    // Read Groq API key from extension settings (stored by popup under "groq_api_key").
+    let apiKey = null;
+    try {
+      const stored = await chrome.storage.local.get(['groq_api_key']);
+      apiKey = stored?.groq_api_key || null;
+    } catch (storageErr) {
+      console.debug("[FraudShield] Failed to read Groq API key from storage:", storageErr && storageErr.message ? storageErr.message : storageErr);
+    }
+
+    if (!apiKey) {
+      console.debug("[FraudShield] No Groq API key configured; skipping remote analysis and treating as safe.");
+      return JSON.stringify({
+        flagged: false,
+        severity: "safe",
+        title: null,
+        description: null,
+        details: null,
+        legitimacyAssessment: "No Groq API key configured; skipping AI analysis.",
+      });
+    }
+
+    const response = await fetch(API_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${apiKey}`,
       },
-      {
-        role: "user",
-        content: prompt
-      }
-    ],
-    temperature: 0.1,
-    max_tokens: 1000
-  });
+      body: JSON.stringify({
+        model: MODEL,
+        messages: [
+          {
+            role: "system",
+            content: "You are a cybersecurity fraud detection AI.",
+          },
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+        max_tokens: 1000,
+        temperature: 0.1,
+      }),
+      signal: controller.signal,
+    });
 
-  return completion.choices?.[0]?.message?.content || "";
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      throw new Error(`Model API error ${response.status}: ${errText || response.statusText}`);
+    }
+
+    const data = await response.json();
+    return data.choices?.[0]?.message?.content || "";
+  } catch (err) {
+    // Swallow DOMException AbortError / network errors and degrade gracefully.
+    console.debug("[FraudShield] Model call failed, treating as safe:", err && err.message ? err.message : err);
+    // Return JSON string so callers still get a valid object through parseJSON.
+    return JSON.stringify({
+      flagged: false,
+      severity: "safe",
+      title: null,
+      description: null,
+      details: null,
+      legitimacyAssessment: "Model call failed or timed out; treating as safe.",
+    });
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }
 
-
-
-// ─── Safe JSON parse ─────────────────────────────────────────────────────────
+// ─── Safe JSON parse ──────────────────────────────────────────────────────────
 function parseJSON(text) {
   try {
     const clean = text.replace(/```json|```/g, "").trim();
@@ -152,7 +203,7 @@ function parseJSON(text) {
       severity: "safe",
       title: null,
       description: null,
-      details: null
+      details: null,
     };
   }
 }
