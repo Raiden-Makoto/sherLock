@@ -37,11 +37,8 @@ const THRESHOLD = {
 // or card details on their own domains. We down-weight risk on these to avoid false positives.
 const SAFE_FINANCIAL_DOMAINS = [
   'chase.com',
-  'secure.chase.com',
   'bankofamerica.com',
-  'www.bankofamerica.com',
   'wellsfargo.com',
-  'www.wellsfargo.com',
   'td.com',
   'tdbank.com',
   'scotiabank.com',
@@ -53,6 +50,11 @@ const SAFE_FINANCIAL_DOMAINS = [
   'citibank.com',
   'hsbc.com',
 ];
+
+function isTrustedFinancialDomain(hostname) {
+  const host = (hostname || '').toLowerCase();
+  return SAFE_FINANCIAL_DOMAINS.some((root) => host === root || host.endsWith(`.${root}`));
+}
 
 // Flag types
 export const FLAG = {
@@ -328,6 +330,24 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
     });
   }
 
+  // Soften AI/heuristic flags on known, trusted banking domains to avoid false positives.
+  try {
+    const host = (domain || '').toLowerCase();
+    if (isTrustedFinancialDomain(host)) {
+      for (const flag of flags) {
+        if (flag.type === FLAG.URL_RISK || flag.type === FLAG.FAKE_SITE || flag.type === FLAG.CONTENT_MISMATCH) {
+          // Downgrade any "danger" severity to "warning" on trusted bank domains
+          // unless there is a mobile alert corroborating the risk.
+          if (flag.severity === SEVERITY.DANGER && !mobileAlertActive) {
+            flag.severity = SEVERITY.WARNING;
+          }
+        }
+      }
+    }
+  } catch {
+    // Ignore trust adjustments if hostname parsing fails.
+  }
+
   const layered = computeLayeredRisk({ flags, inputSummary, forms, url, domain });
   riskBreakdown.push(...layered.breakdown);
 
@@ -430,10 +450,18 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
     );
   }
 
+  // Extra risk for non-trusted domains that are collecting credentials or card details.
+  const isTrustedBankDomain = isTrustedFinancialDomain(host);
+  if (!isTrustedBankDomain && (inputSummary.hasCredentialForm || inputSummary.hasCardForm || inputSummary.hasCardLikeForm)) {
+    add(
+      10,
+      'Sensitive form on untrusted domain',
+      'This site is collecting login or payment details on a domain that is not a known financial institution.'
+    );
+  }
+
   // Reduce false positives on major, well-known banking domains when there are no
   // explicit URL/fake-site/mobile-alert flags (only structural/sensitivity signals).
-  const hostForTrust = host;
-  const isTrustedBankDomain = SAFE_FINANCIAL_DOMAINS.includes(hostForTrust);
   const hasExplicitHighRiskFlag = (flags || []).some((flag) =>
     flag.type === FLAG.URL_RISK ||
     flag.type === FLAG.FAKE_SITE ||
@@ -443,7 +471,7 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
   if (isTrustedBankDomain && !hasExplicitHighRiskFlag) {
     // Down-weight the score so ordinary login/checkout flows on official domains
     // do not show as warnings based solely on form structure.
-    score = Math.max(0, Math.min(100, score - 20));
+    score = Math.max(0, Math.min(THRESHOLD.WARNING - 1, score - 20));
   }
 
   score = Math.max(0, Math.min(100, score));
