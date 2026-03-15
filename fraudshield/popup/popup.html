@@ -27,6 +27,11 @@
     <div class="status-bar" id="statusBar">
       <div class="status-dot" id="statusDot"></div>
       <span class="status-text" id="statusText">Checking page...</span>
+      <div class="status-right">
+        <div class="verified-badge" id="verifiedBadge" style="display:none;">
+          Verified Safe
+        </div>
+      </div>
     </div>
 
     <main class="main-panel">
@@ -56,7 +61,10 @@
       </section>
 
       <div class="analyze-row">
-        <button class="analyze-btn" id="analyzeBtn">Scan Page</button>
+        <button class="analyze-btn" id="analyzeBtn">
+          <span class="btn-label" id="analyzeBtnLabel">Scan Page</span>
+          <span class="btn-spinner" id="analyzeBtnSpinner" aria-hidden="true"></span>
+        </button>
       </div>
 
       <section class="activity-section">
@@ -67,17 +75,36 @@
 
     <div class="settings-panel" id="settingsPanel" style="display:none;">
       <div class="settings-header">
-        <button class="back-btn" id="backBtn">← BACK</button>
         <span class="settings-title">SETTINGS</span>
+        <button class="back-btn" id="backBtn">BACK</button>
       </div>
       <div class="settings-body">
-        <label class="setting-label">Relay URL</label>
-        <input type="text" class="setting-input" id="relayUrlInput" placeholder="https://..." />
-        <label class="setting-label">Sync Code</label>
-        <div class="pair-row">
-          <input type="text" class="setting-input" id="pairCodeInput" />
-          <button class="gen-btn" id="genCodeBtn">GENERATE</button>
+        <div class="section-label" style="margin-top: 6px;">PROTECTION</div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Strict Blocking</div>
+            <div class="toggle-sub">Block sensitive personal info entry on non-whitelisted sites.</div>
+          </div>
+          <div class="toggle" id="toggleStrictBlocking" data-checked="false" role="switch" aria-checked="false" tabindex="0"></div>
         </div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Safety Notifications</div>
+            <div class="toggle-sub">Show a notification when a site is verified safe or flagged.</div>
+          </div>
+          <div class="toggle" id="toggleSafetyNotif" data-checked="false" role="switch" aria-checked="false" tabindex="0"></div>
+        </div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Auto-Scan Forms</div>
+            <div class="toggle-sub">Automatically scan when login or payment fields are detected.</div>
+          </div>
+          <div class="toggle" id="toggleAutoScan" data-checked="true" role="switch" aria-checked="true" tabindex="0"></div>
+        </div>
+
         <button class="save-btn" id="saveSettingsBtn">SAVE</button>
         <div id="saveStatus" class="save-status"></div>
       </div>

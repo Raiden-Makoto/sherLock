@@ -1,10 +1,12 @@
-// FraudShield — Content Script
+// SherLock — Content Script
 // Smart scanning: only auto-triggers AI when sensitive input fields are detected.
 // For pages without sensitive forms, the user can manually trigger via popup.
 // This avoids wasteful API calls on every page.
 
 (function () {
   'use strict';
+
+  const AUTO_SCAN_FORMS_KEY = 'auto_scan_forms';
 
   const DEBOUNCE_MS = 1000;         // Wait 1s after sensitive field detected before analyzing
   const REANALYZE_INTERVAL = 90000; // Don't re-scan same page more than once per 90s
@@ -125,6 +127,7 @@
   let analysisInProgress = false;
   let overlayVisible = false;
   let mobileAlertActive = false;
+  let autoScanFormsEnabled = true;
   let debounceTimer = null;
   let pageBlocked = false;
 
@@ -139,6 +142,17 @@
     if (window.location.href.startsWith('chrome://') ||
         window.location.href.startsWith('chrome-extension://') ||
         window.location.href.startsWith('about:')) return;
+
+    chrome.storage.local.get([AUTO_SCAN_FORMS_KEY], (data) => {
+      autoScanFormsEnabled = data[AUTO_SCAN_FORMS_KEY] !== false;
+    });
+
+    chrome.storage.onChanged.addListener((changes, areaName) => {
+      if (areaName !== 'local') return;
+      if (changes[AUTO_SCAN_FORMS_KEY]) {
+        autoScanFormsEnabled = changes[AUTO_SCAN_FORMS_KEY].newValue !== false;
+      }
+    });
 
     chrome.runtime.sendMessage({ type: 'GET_MOBILE_STATE' }, (resp) => {
       if (chrome.runtime.lastError) return;
@@ -172,6 +186,8 @@
 
   function checkAndMaybeTrigger() {
     if (pageBlocked) return;
+
+    if (!autoScanFormsEnabled) return;
 
     const scan = scanPage();
 
@@ -235,7 +251,7 @@
     const scan = scanPage();
 
     try {
-      console.log('[FraudShield][content] Sensitive field summary for page', {
+      console.log('[SherLock][content] Sensitive field summary for page', {
         url: effectiveUrl,
         domain: effectiveDomain,
         sensitiveFields: scan.sensitiveFields,
@@ -515,7 +531,7 @@
       <div style="position:fixed;top:0;left:0;right:0;z-index:2147483647;background:linear-gradient(135deg,#cf352e 0%,#8b1a16 100%);color:#F9F6EE;font-family:'Georgia',serif;padding:12px 20px;display:flex;align-items:center;gap:12px;box-shadow:0 4px 20px rgba(207,53,46,0.5);border-bottom:2px solid rgba(249,246,238,0.3);">
         <div style="font-size:22px;flex-shrink:0;">📱</div>
         <div style="flex:1;">
-          <div style="font-size:12px;font-weight:bold;letter-spacing:0.08em;text-transform:uppercase;opacity:0.8;margin-bottom:2px;">FraudShield Mobile Alert</div>
+          <div style="font-size:12px;font-weight:bold;letter-spacing:0.08em;text-transform:uppercase;opacity:0.8;margin-bottom:2px;">SherLock Mobile Alert</div>
           <div style="font-size:14px;">${escapeHtml(message || 'Your mobile device flagged this session as suspicious. Do not enter financial info.')}</div>
         </div>
         <button id="fs-banner-dismiss" style="background:rgba(255,255,255,0.2);border:1px solid rgba(255,255,255,0.4);color:#F9F6EE;padding:4px 12px;border-radius:4px;cursor:pointer;font-size:12px;flex-shrink:0;">Dismiss</button>
@@ -536,7 +552,7 @@
       <style>@keyframes fs-pulse{0%,100%{opacity:1}50%{opacity:0.55}}@keyframes fs-spin{to{transform:rotate(360deg)}}</style>
       <div style="position:fixed;bottom:20px;right:20px;z-index:2147483646;background:#0d031b;border:1px solid rgba(207,53,46,0.45);border-radius:8px;color:#F9F6EE;padding:9px 15px;font-family:'Georgia',serif;font-size:13px;display:flex;align-items:center;gap:10px;box-shadow:0 4px 20px rgba(0,0,0,0.5);animation:fs-pulse 1.5s infinite;">
         <div style="width:13px;height:13px;border:2px solid #cf352e;border-top-color:transparent;border-radius:50%;animation:fs-spin 0.8s linear infinite;flex-shrink:0;"></div>
-        FraudShield scanning…
+        SherLock scanning…
       </div>`;
     document.body.appendChild(badge);
   }
@@ -554,12 +570,18 @@
     const blockTitle = title || primaryDangerFlag.title || 'Website Blocked';
     const blockMessage = message
       || primaryDangerFlag.description
-      || 'FraudShield blocked this page because it appears to be a scam or phishing website.';
+      || 'SherLock blocked this page because it appears to be a scam or phishing website.';
     const details = primaryDangerFlag.details || 'Sensitive information could be at risk on this page.';
     const riskSummary = riskScore == null ? '' : `Layered risk score: ${riskScore}/100${riskLevel ? ` (${riskLevel.toUpperCase()})` : ''}.`;
     const breakdownSummary = Array.isArray(riskBreakdown) && riskBreakdown.length
-      ? riskBreakdown.slice(0, 4).map((item) => `+${item.points} ${item.label}`).join(' • ')
-      : ''; 
+      ? riskBreakdown
+        .slice()
+        .sort((a, b) => Number(b?.points || 0) - Number(a?.points || 0))
+        .slice(0, 3)
+        .map((item) => String(item?.label || '').trim())
+        .filter(Boolean)
+        .join(' • ')
+      : '';
 
     if (document.getElementById('fs-block-page')) {
       const titleEl = document.getElementById('fs-block-title');
@@ -580,36 +602,59 @@
 
     const overlay = document.createElement('div');
     overlay.id = 'fs-block-page';
+    const dangerIcon = `
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M12 2l8.66 5v10L12 22l-8.66-5V7L12 2z" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M12 7.2v6.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path d="M12 17.2h.01" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+      </svg>`;
+
     overlay.innerHTML = `
-      <div style="position:fixed;inset:0;z-index:2147483647;background:linear-gradient(180deg,#120202 0%,#250606 55%,#0d031b 100%);color:#F9F6EE;font-family:Georgia,serif;display:flex;align-items:center;justify-content:center;padding:24px;">
-        <div style="width:min(760px,96vw);background:rgba(10,6,18,0.92);border:1px solid rgba(207,53,46,0.45);border-radius:18px;box-shadow:0 20px 80px rgba(0,0,0,0.6);padding:28px 24px;">
-          <div style="display:flex;align-items:center;gap:14px;margin-bottom:18px;">
-            <div style="width:56px;height:56px;border-radius:50%;background:#cf352e;display:flex;align-items:center;justify-content:center;font-size:30px;flex-shrink:0;">🛑</div>
-            <div>
-              <div style="font-size:12px;letter-spacing:0.12em;text-transform:uppercase;color:#e6b6b0;font-weight:bold;">FraudShield Protection</div>
-              <h1 id="fs-block-title" style="margin:4px 0 0 0;font-size:30px;line-height:1.15;">${escapeHtml(blockTitle)}</h1>
+      <style>
+        @keyframes fs-fadeIn { from { opacity: 0 } to { opacity: 1 } }
+        @keyframes fs-riseIn { from { transform: translateY(10px); opacity: 0 } to { transform: translateY(0); opacity: 1 } }
+        #fs-block-page { animation: fs-fadeIn .18s ease-out; }
+        #fs-block-page .fs-card { animation: fs-riseIn .22s ease-out; }
+        #fs-block-page .fs-btn:active { transform: translateY(1px); }
+        #fs-block-page{color:#F9F6EE;}
+        #fs-block-page, #fs-block-page *{box-sizing:border-box;color:inherit;font-family:'Lexend Deca',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;}
+        #fs-block-page button{color:inherit;}
+      </style>
+      <div style="position:fixed;inset:0;z-index:2147483647;background:radial-gradient(1200px 700px at 20% 10%, rgba(207,53,46,0.22), transparent 55%), radial-gradient(900px 600px at 90% 90%, rgba(139,26,22,0.22), transparent 55%), linear-gradient(180deg,#070510 0%,#0d031b 100%);color:#F9F6EE;font-family:'Lexend Deca',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;">
+        <div style="padding:1px;border-radius:18px;background:linear-gradient(135deg, rgba(207,53,46,0.95) 0%, rgba(139,26,22,0.95) 50%, rgba(207,53,46,0.30) 100%);box-shadow:0 24px 90px rgba(0,0,0,0.70);">
+          <div class="fs-card" style="width:min(820px,96vw);background:rgba(15,10,28,0.72);border:1px solid rgba(255,255,255,0.10);border-radius:18px;box-shadow:inset 0 1px 0 rgba(255,255,255,0.06);overflow:hidden;">
+          <div style="display:flex;align-items:center;gap:12px;padding:18px 18px;border-bottom:1px solid rgba(255,255,255,0.10);background:linear-gradient(135deg,#cf352e 0%,#8b1a16 100%);">
+            <div style="width:44px;height:44px;border-radius:12px;background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.18);display:flex;align-items:center;justify-content:center;color:#ffe2df;flex-shrink:0;">
+              ${dangerIcon}
+            </div>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:11px;letter-spacing:0.14em;text-transform:uppercase;color:rgba(255,255,255,0.86);font-weight:700;">SherLock Protection</div>
+              <h1 id="fs-block-title" style="margin:4px 0 0 0;font-size:26px;line-height:1.15;letter-spacing:-0.01em;">${escapeHtml(blockTitle)}</h1>
             </div>
           </div>
 
-          <div id="fs-block-message" style="font-size:18px;line-height:1.5;color:#f5dfdb;margin-bottom:12px;">
-            ${escapeHtml(blockMessage)}
-          </div>
+          <div style="padding:18px;background:rgba(5,3,12,0.55);">
+            ${riskScore == null ? '' : `<div id="fs-block-risk" style="font-size:12px;color:rgba(255,255,255,0.78);margin-bottom:12px;padding:10px 12px;border:1px solid rgba(207,53,46,0.22);border-radius:12px;background:rgba(255,255,255,0.03);">${escapeHtml(riskSummary)}</div>`}
 
-          <div id="fs-block-details" style="font-size:14px;line-height:1.6;color:#d7c5c0;margin-bottom:10px;">
-            ${escapeHtml(details)}
-          </div>
+            <div id="fs-block-message" style="font-size:15px;line-height:1.55;color:rgba(255,255,255,0.88);margin-bottom:10px;">
+              ${escapeHtml(blockMessage)}
+            </div>
 
-          <div id="fs-block-risk" style="font-size:13px;line-height:1.5;color:#f0ccc6;margin-bottom:6px;">${escapeHtml(riskSummary)}</div>
-          <div id="fs-block-breakdown" style="font-size:12px;line-height:1.5;color:#bea8a1;margin-bottom:18px;">${escapeHtml(breakdownSummary)}</div>
+            <div id="fs-block-details" style="font-size:13px;line-height:1.55;color:rgba(255,255,255,0.70);margin-bottom:10px;">
+              ${escapeHtml(details)}
+            </div>
 
-          <div style="font-size:13px;color:#bfa9a2;background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:10px;padding:12px 14px;margin-bottom:18px;">
-            Domain: ${escapeHtml(effectiveDomain)}<br>
-            Advice: close this page and do not enter passwords, card numbers, banking details, or verification codes.
-          </div>
+            <div id="fs-block-breakdown" style="font-size:12px;line-height:1.55;color:rgba(255,255,255,0.58);margin-bottom:16px;">${escapeHtml(breakdownSummary)}</div>
 
-          <div style="display:flex;gap:10px;flex-wrap:wrap;">
-            <button id="fs-back-button" style="background:#cf352e;color:#fff;border:none;border-radius:10px;padding:12px 16px;font-size:14px;font-weight:bold;cursor:pointer;">Go Back</button>
-            <button id="fs-close-tab-button" style="background:rgba(255,255,255,0.08);color:#F9F6EE;border:1px solid rgba(255,255,255,0.18);border-radius:10px;padding:12px 16px;font-size:14px;cursor:pointer;">Close Tab</button>
+            <div style="font-size:12px;color:rgba(255,255,255,0.66);background:rgba(255,255,255,0.04);border:1px solid rgba(255,255,255,0.08);border-radius:12px;padding:12px 14px;margin-bottom:16px;">
+              Domain: ${escapeHtml(effectiveDomain)}<br>
+              Advice: close this page and do not enter passwords, card numbers, banking details, or verification codes.
+            </div>
+
+            <div style="display:flex;gap:10px;flex-wrap:wrap;">
+              <button class="fs-btn" id="fs-back-button" style="appearance:none;-webkit-appearance:none;background:linear-gradient(135deg,#cf352e 0%,#8b1a16 100%);color:#fff;border:none;border-radius:12px;padding:12px 16px;font-size:13px;font-weight:700;cursor:pointer;">Go Back</button>
+              <button class="fs-btn" id="fs-close-tab-button" style="appearance:none;-webkit-appearance:none;background:rgba(255,255,255,0.06);color:#F9F6EE;border:1px solid rgba(255,255,255,0.14);border-radius:12px;padding:12px 16px;font-size:13px;font-weight:600;cursor:pointer;">Close Tab</button>
+            </div>
           </div>
         </div>
       </div>`;
@@ -621,7 +666,13 @@
     });
 
     document.getElementById('fs-close-tab-button')?.addEventListener('click', () => {
-      window.close();
+      try {
+        chrome.runtime.sendMessage({ type: 'CLOSE_TAB' }, () => {
+          // Ignore response; background will attempt to close the tab.
+        });
+      } catch (e) {
+        // ignore
+      }
     });
   }
 
@@ -639,43 +690,86 @@
     overlayVisible = true;
 
     const hasDanger = flags.some((f) => f.severity === 'danger');
-    const color = hasDanger ? '#cf352e' : '#e07b00';
-    const bg = hasDanger
-      ? 'linear-gradient(160deg,#1c0505 0%,#0d031b 100%)'
-      : 'linear-gradient(160deg,#1c0e03 0%,#0d031b 100%)';
+    const accent = hasDanger ? '#cf352e' : '#e07b00';
+    const accentSoft = hasDanger ? 'rgba(207,53,46,0.18)' : 'rgba(224,123,0,0.16)';
+
+    const warningHatUrl = (() => {
+      try {
+        return chrome.runtime.getURL('icons/SherlockHat.png');
+      } catch {
+        return '';
+      }
+    })();
+
+    const iconShield = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M12 2l8.66 5v10L12 22l-8.66-5V7L12 2z" stroke="currentColor" stroke-width="1.8"/>
+      </svg>`;
+    const iconAlert = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M12 9v4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+        <path d="M12 16.5h.01" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/>
+        <path d="M10.3 4.6l-8.3 14.4h20L13.7 4.6a2 2 0 0 0-3.4 0z" stroke="currentColor" stroke-width="1.6"/>
+      </svg>`;
+    const iconPhone = `
+      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M8.5 3.5h7A2.5 2.5 0 0 1 18 6v12a2.5 2.5 0 0 1-2.5 2.5h-7A2.5 2.5 0 0 1 6 18V6A2.5 2.5 0 0 1 8.5 3.5z" stroke="currentColor" stroke-width="1.8"/>
+        <path d="M10 18.2h4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+      </svg>`;
+
+    const iconByType = {
+      mobile_alert: iconPhone,
+      fake_site: iconShield,
+      content_mismatch: iconAlert,
+      layered_risk: iconAlert,
+    };
 
     const flagsHTML = flags.map((flag) => {
-      const icon = { mobile_alert: '📱', fake_site: '🎭', content_mismatch: '⚠️' }[flag.type] || '⚠️';
       const sc = flag.severity === 'danger' ? '#cf352e' : '#e07b00';
+      const icon = iconByType[flag.type] || iconAlert;
       return `
-        <div style="border:1px solid ${sc}40;border-left:3px solid ${sc};border-radius:6px;padding:11px 13px;margin-bottom:9px;background:rgba(0,0,0,0.25);">
-          <div style="display:flex;align-items:center;gap:8px;margin-bottom:5px;">
-            <span style="font-size:15px;">${icon}</span>
-            <span style="font-size:12px;font-weight:bold;color:${sc};letter-spacing:0.05em;text-transform:uppercase;flex:1;">${escapeHtml(flag.title || flag.type)}</span>
-            <span style="font-size:9px;padding:2px 7px;border-radius:10px;background:${sc}28;color:${sc};font-weight:bold;text-transform:uppercase;letter-spacing:0.1em;">${flag.severity}</span>
+        <div style="border:1px solid rgba(255,255,255,0.10);border-left:3px solid ${sc};border-radius:12px;padding:11px 12px;margin-bottom:10px;background:rgba(255,255,255,0.03);">
+          <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;">
+            <div style="width:24px;height:24px;border-radius:8px;background:rgba(255,255,255,0.03);border:1px solid rgba(255,255,255,0.08);display:flex;align-items:center;justify-content:center;color:${sc};flex-shrink:0;">${icon}</div>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:12px;font-weight:700;color:rgba(255,255,255,0.86);letter-spacing:0.02em;">${escapeHtml(flag.title || flag.type)}</div>
+            </div>
+            <span style="font-size:9px;padding:2px 8px;border-radius:999px;background:${sc}26;color:${sc};border:1px solid ${sc}40;font-weight:800;text-transform:uppercase;letter-spacing:0.12em;">${escapeHtml(String(flag.severity || '').toUpperCase())}</span>
           </div>
-          <div style="font-size:12px;color:#d4c9b8;line-height:1.5;">${escapeHtml(flag.description || '')}</div>
-          ${flag.details ? `<div style="font-size:11px;color:#9a8878;margin-top:5px;line-height:1.45;font-style:italic;">${escapeHtml(flag.details)}</div>` : ''}
+          <div style="font-size:13px;color:rgba(255,255,255,0.78);line-height:1.5;">${escapeHtml(flag.description || '')}</div>
+          ${flag.details ? `<div style="font-size:12.5px;color:rgba(255,255,255,0.62);margin-top:8px;line-height:1.55;">${escapeHtml(flag.details)}</div>` : ''}
         </div>`;
     }).join('');
 
     const overlay = document.createElement('div');
     overlay.id = 'fs-flag-overlay';
+    const headerBg = hasDanger
+      ? 'linear-gradient(135deg,#cf352e 0%,#8b1a16 100%)'
+      : 'linear-gradient(135deg,#f59e0b 0%,#d97706 50%,#b45309 100%)';
     overlay.innerHTML = `
-      <style>@keyframes fs-slideIn{from{transform:translateY(16px);opacity:0}to{transform:translateY(0);opacity:1}}</style>
-      <div style="position:fixed;bottom:20px;right:20px;z-index:2147483645;width:355px;max-height:78vh;overflow-y:auto;background:${bg};border:1px solid ${color}55;border-radius:12px;color:#F9F6EE;font-family:'Georgia',serif;box-shadow:0 8px 40px rgba(207,53,46,0.28),0 0 0 1px rgba(207,53,46,0.08);animation:fs-slideIn 0.3s ease-out;">
-        <div style="padding:13px 15px;border-bottom:1px solid ${color}28;display:flex;align-items:center;gap:10px;">
-          <div style="width:27px;height:27px;background:${color};border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:13px;flex-shrink:0;">🛡️</div>
-          <div style="flex:1;">
-            <div style="font-size:13px;font-weight:bold;letter-spacing:0.04em;">FraudShield Alert</div>
-            <div style="font-size:10px;opacity:0.55;">${flags.length} issue${flags.length !== 1 ? 's' : ''} detected</div>
+      <style>
+        @keyframes fs-slideIn{from{transform:translateY(12px);opacity:0}to{transform:translateY(0);opacity:1}}
+        #fs-flag-overlay{color:#F9F6EE;}
+        #fs-flag-overlay, #fs-flag-overlay *{box-sizing:border-box;color:inherit;font-family:'Lexend Deca',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;}
+        #fs-flag-overlay button{color:inherit;}
+        #fs-flag-overlay .fs-card::-webkit-scrollbar{width:10px}
+        #fs-flag-overlay .fs-card::-webkit-scrollbar-thumb{background:rgba(255,255,255,0.10);border-radius:999px}
+      </style>
+      <div class="fs-card" style="position:fixed;bottom:18px;right:18px;z-index:2147483645;width:360px;max-height:78vh;overflow-y:auto;background:radial-gradient(600px 240px at 20% 10%, ${accentSoft}, transparent 60%), linear-gradient(180deg, rgba(13,3,27,0.96) 0%, rgba(13,3,27,0.82) 100%);border:1px solid rgba(255,255,255,0.12);border-radius:16px;color:#F9F6EE;font-family:'Lexend Deca',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;box-shadow:0 10px 45px rgba(0,0,0,0.55);backdrop-filter:blur(10px);animation:fs-slideIn 0.22s ease-out;">
+        <div style="padding:14px 14px;border-bottom:1px solid rgba(255,255,255,0.10);display:flex;align-items:center;gap:12px;background:${headerBg};">
+          <div style="width:38px;height:38px;background:rgba(0,0,0,0.18);border:1px solid rgba(255,255,255,0.18);border-radius:14px;display:flex;align-items:center;justify-content:center;color:${accent};flex-shrink:0;overflow:hidden;padding:4px;">
+            ${hasDanger ? iconShield : (warningHatUrl ? `<img src="${warningHatUrl}" alt="SherLock" style="width:100%;height:100%;display:block;object-fit:contain;"/>` : iconShield)}
           </div>
-          <button id="fs-close-overlay" style="background:transparent;border:none;color:#F9F6EE;width:28px;height:28px;border-radius:50%;cursor:pointer;font-size:18px;line-height:1;flex-shrink:0;display:flex;align-items:center;justify-content:center;">×</button>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:15px;font-weight:900;letter-spacing:0.01em;">SherLock Alert</div>
+            <div style="font-size:10.5px;color:rgba(255,255,255,0.78);">${flags.length} issue${flags.length !== 1 ? 's' : ''} detected</div>
+          </div>
+          <button id="fs-close-overlay" style="background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.18);color:#F9F6EE;width:30px;height:30px;border-radius:12px;cursor:pointer;font-size:18px;line-height:1;flex-shrink:0;display:flex;align-items:center;justify-content:center;">×</button>
         </div>
-        <div style="padding:13px;">
-          ${riskScore == null ? '' : `<div style="font-size:12px;color:#f0d2c8;margin-bottom:10px;padding:8px 10px;border:1px solid ${color}30;border-radius:8px;background:rgba(255,255,255,0.03);">Layered risk score: <strong>${escapeHtml(String(riskScore))}/100</strong>${riskLevel ? ` • ${escapeHtml(String(riskLevel).toUpperCase())}` : ''}</div>`}
+        <div style="padding:14px;">
+          ${riskScore == null ? '' : `<div style="font-size:13px;color:rgba(255,255,255,0.80);margin-bottom:12px;padding:10px 12px;border:1px solid rgba(255,255,255,0.10);border-radius:12px;background:rgba(255,255,255,0.03);">Layered risk score: <strong>${escapeHtml(String(riskScore))}/100</strong>${riskLevel ? ` • ${escapeHtml(String(riskLevel).toUpperCase())}` : ''}</div>`}
           ${flagsHTML}
-          <div style="font-size:10px;color:#706050;text-align:center;margin-top:6px;">Do not enter financial information on this page</div>
+          <div style="font-size:10.5px;color:rgba(255,255,255,0.45);text-align:center;margin-top:8px;">Do not enter financial information on this page</div>
         </div>
       </div>`;
 
