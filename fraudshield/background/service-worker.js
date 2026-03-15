@@ -1,13 +1,13 @@
 // FraudShield — Background Service Worker
-// Handles: mobile alert polling, AI analysis orchestration, layered scoring, and flag state management
+// Multi-stage pipeline: (1) Official domain verification, (2) Trust score, (3) Deep HTML inspection.
 
-import { analyzeURL, analyzePageWithAI, detectFakeSite } from './ai-analyzer.js';
+import { analyzeURL, analyzePageWithAI, detectFakeSite, verifyOfficialDomain } from './ai-analyzer.js';
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 const MOBILE_RELAY_URL_KEY = 'mobile_relay_url';
 const PAIR_CODE_KEY = 'pair_code';
 
-// Layered scoring config
+// Layered scoring config — scores are additive; high-risk combos should reach DANGER (65+)
 const SCORE = {
   URL_WARNING: 22,
   URL_DANGER: 42,
@@ -18,42 +18,213 @@ const SCORE = {
   MOBILE_ALERT: 60,
   PAYMENT_CONTEXT: 8,
   AUTH_CONTEXT: 8,
-  CREDENTIAL_FORM: 12,
-  CARD_FORM: 14,
-  USERNAME_ONLY_FORM: 4,
-  CARD_LIKE_FORM: 6,
+  CREDENTIAL_FORM: 16,
+  CARD_FORM: 22,
+  USERNAME_ONLY_FORM: 6,
+  CARD_LIKE_FORM: 14,
   PAYMENT_IFRAME: 8,
   AUTH_IFRAME: 8,
   SENSITIVE_FIELD_BONUS_CAP: 12,
+  THIRD_PARTY_FORM_SENSITIVE: 28,   // Form hoster (e.g. Google Forms) + sensitive fields
+  SENSITIVE_ON_UNTRUSTED: 14,       // Card/credential on non-bank domain
+  FORM_HOSTER_PHISHING_BONUS: 22,   // Form hoster + card/credential (compound severity)
+  SCAM_LANDING_SIGNALS: 45,         // Page content suggests gift card / free code scam
 };
 
 const THRESHOLD = {
   WARNING: 30,
   DANGER: 65,
   BLOCK: 85,
+  TRUST_SCORE_MIN: 70,
 };
 
-// Major financial institutions that are generally safe when collecting credentials
-// or card details on their own domains. We down-weight risk on these to avoid false positives.
+// Step 1: Instant local whitelist — most common trusted sites.
+const TOP_50 = new Set([
+  'google.com', 'youtube.com', 'facebook.com', 'amazon.com', 'twitter.com', 'instagram.com',
+  'linkedin.com', 'wikipedia.org', 'github.com', 'microsoft.com', 'apple.com', 'netflix.com',
+  'reddit.com', 'yahoo.com', 'paypal.com', 'ebay.com', 'zoom.us', 'dropbox.com', 'adobe.com',
+  'cloudflare.com', 'stackoverflow.com', 'spotify.com', 'twitch.tv', 'discord.com', 'slack.com',
+  'atlassian.com', 'notion.so', 'figma.com', 'canva.com', 'shopify.com', 'stripe.com',
+  'chase.com', 'bankofamerica.com', 'wellsfargo.com', 'td.com', 'capitalone.com',
+  'americanexpress.com', 'hsbc.com', 'rbc.com', 'bmo.com', 'cibc.com', 'scotiabank.com',
+  'bankofchina.com', 'cnn.com', 'bbc.com', 'nytimes.com', 'medium.com', 'wordpress.org',
+]);
+
+// User-generated form hosters: anyone can create forms here. Phishing forms (card/credential
+// harvesters) are common. Do NOT trust TOP_50 when on these hosts + sensitive fields.
+const FORM_HOSTER_PATTERNS = [
+  /^docs\.google\.com$/i,
+  /^forms\.google\.com$/i,
+  /^sites\.google\.com$/i,
+  /^forms\.office\.com$/i,
+  /^typeform\.com$/i,
+  /^jotform\.com$/i,
+  /^tally\.so$/i,
+  /^surveymonkey\.com$/i,
+  /^formspree\.io$/i,
+];
+
+function isFormHoster(hostname) {
+  const h = (hostname || '').toLowerCase();
+  return FORM_HOSTER_PATTERNS.some((p) => p.test(h));
+}
+
+const TRANCO_TOP_N = 100000;
+const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const TRUST_CACHE_KEY_PREFIX = 'fs_trust_';
+
+// Two-part TLDs (e.g. co.uk) — take 3 parts for registrable domain.
+const TWO_PART_TLDS = new Set(['uk', 'au', 'jp', 'nz', 'za', 'br', 'kr', 'in', 'my', 'sg']);
+
+function getRootDomain(hostname) {
+  const h = (hostname || '').toLowerCase().replace(/^www\./, '');
+  const parts = h.split('.').filter(Boolean);
+  if (parts.length <= 2) return h;
+  const last = parts[parts.length - 1];
+  if (parts.length >= 3 && TWO_PART_TLDS.has(last)) {
+    return parts.slice(-3).join('.');
+  }
+  return parts.slice(-2).join('.');
+}
+
+function isInTop50(hostname) {
+  const root = getRootDomain(hostname);
+  return TOP_50.has(root);
+}
+
+/** Returns 'SAFE' | 'TRUSTED' | 'UNKNOWN'. Caches result in chrome.storage.local for 7 days. */
+async function isDomainPopular(hostname) {
+  const root = getRootDomain(hostname);
+  if (!root) return 'UNKNOWN';
+
+  if (isInTop50(hostname)) return 'SAFE';
+
+  const cacheKey = TRUST_CACHE_KEY_PREFIX + root;
+  try {
+    const stored = await chrome.storage.local.get([cacheKey]);
+    const entry = stored[cacheKey];
+    if (entry && typeof entry.result === 'string' && typeof entry.ts === 'number') {
+      if (Date.now() - entry.ts < CACHE_TTL_MS) {
+        return entry.result;
+      }
+    }
+  } catch (e) {
+    console.debug('[FraudShield] Trust cache read failed:', e && e.message ? e.message : e);
+  }
+
+  let result = 'UNKNOWN';
+  try {
+    const resp = await fetch(`https://tranco-list.eu/api/ranks/domain/${encodeURIComponent(root)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (resp.ok) {
+      const data = await resp.json();
+      const ranks = data.ranks || [];
+      const bestRank = ranks.length
+        ? Math.min(...ranks.map((r) => (typeof r.rank === 'number' ? r.rank : Infinity)))
+        : Infinity;
+      result = bestRank <= TRANCO_TOP_N ? 'TRUSTED' : 'UNKNOWN';
+    }
+  } catch (e) {
+    console.debug('[FraudShield] Tranco API failed:', e && e.message ? e.message : e);
+  }
+
+  try {
+    await chrome.storage.local.set({
+      [cacheKey]: { result, ts: Date.now() },
+    });
+  } catch (e) {
+    console.debug('[FraudShield] Trust cache write failed:', e && e.message ? e.message : e);
+  }
+
+  return result;
+}
+
+// Legacy: still used in computeLayeredRisk for scoring adjustments.
 const SAFE_FINANCIAL_DOMAINS = [
-  'chase.com',
-  'bankofamerica.com',
-  'wellsfargo.com',
-  'td.com',
-  'tdbank.com',
-  'scotiabank.com',
-  'rbc.com',
-  'bmo.com',
-  'cibc.com',
-  'capitalone.com',
-  'americanexpress.com',
-  'citibank.com',
-  'hsbc.com',
+  'chase.com', 'bankofamerica.com', 'wellsfargo.com', 'td.com', 'tdbank.com', 'scotiabank.com',
+  'rbc.com', 'bmo.com', 'cibc.com', 'capitalone.com', 'americanexpress.com', 'citibank.com', 'hsbc.com',
 ];
 
 function isTrustedFinancialDomain(hostname) {
   const host = (hostname || '').toLowerCase();
   return SAFE_FINANCIAL_DOMAINS.some((root) => host === root || host.endsWith(`.${root}`));
+}
+
+// ─── Trust score (0–100): domain age + entropy; used to gate deep inspection ───
+let cachedTrustConfig = null;
+
+async function getTrustConfig() {
+  if (cachedTrustConfig) return cachedTrustConfig;
+  try {
+    const url = chrome.runtime.getURL('config.json');
+    const resp = await fetch(url);
+    if (!resp.ok) {
+      cachedTrustConfig = { trust_threshold: THRESHOLD.TRUST_SCORE_MIN };
+      return cachedTrustConfig;
+    }
+    const raw = await resp.json();
+    cachedTrustConfig = {
+      trust_threshold: typeof raw.trust_threshold === 'number' ? raw.trust_threshold : THRESHOLD.TRUST_SCORE_MIN,
+    };
+    return cachedTrustConfig;
+  } catch {
+    cachedTrustConfig = { trust_threshold: THRESHOLD.TRUST_SCORE_MIN };
+    return cachedTrustConfig;
+  }
+}
+
+function shannonEntropy(str) {
+  if (!str || str.length === 0) return 0;
+  const freq = {};
+  for (const ch of str) {
+    freq[ch] = (freq[ch] || 0) + 1;
+  }
+  let entropy = 0;
+  const len = str.length;
+  Object.values(freq).forEach((count) => {
+    const p = count / len;
+    entropy -= p * Math.log2(p);
+  });
+  return entropy;
+}
+
+async function getDomainAgeDays(hostname) {
+  const root = hostname.replace(/^www\./, '').split('.').slice(-2).join('.');
+  try {
+    const resp = await fetch(`https://rdap.org/domain/${encodeURIComponent(root)}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+    });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    const events = data.events || [];
+    const reg = events.find((e) => e.eventAction === 'registration');
+    if (!reg || !reg.eventDate) return null;
+    const then = new Date(reg.eventDate).getTime();
+    if (Number.isNaN(then)) return null;
+    return Math.max(0, Math.round((Date.now() - then) / (1000 * 60 * 60 * 24)));
+  } catch {
+    return null;
+  }
+}
+
+/** Returns trust score 0–100 (higher = more trusted). Used with threshold to decide deep inspection. */
+async function getDomainTrustScore(hostname) {
+  const host = (hostname || '').toLowerCase().replace(/^www\./, '');
+  const label = host.replace(/\./g, '');
+  const entropy = shannonEntropy(label);
+  const ageDays = await getDomainAgeDays(host);
+
+  let score = 100;
+  if (ageDays != null && ageDays < 30) score -= 40;
+  else if (ageDays != null && ageDays < 90) score -= 15;
+  if (entropy > 3.5) score -= 30;
+  else if (entropy > 3) score -= 10;
+  if (label.length > 25) score -= 10;
+
+  return Math.max(0, Math.min(100, score));
 }
 
 // Flag types
@@ -220,29 +391,114 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 });
 
-// ─── Page Analysis Pipeline ───────────────────────────────────────────────────
+function hasSensitiveInputFields(inputSummary) {
+  if (!inputSummary) return false;
+  return !!(
+    inputSummary.hasCredentialForm ||
+    inputSummary.hasCardForm ||
+    inputSummary.hasCardLikeForm ||
+    inputSummary.hasLoginForm ||
+    (Number(inputSummary.sensitiveCount || 0) > 0)
+  );
+}
+
+function shouldRunFullPipeline(inputSummary) {
+  if (!inputSummary) return false;
+  return !!(
+    hasSensitiveInputFields(inputSummary) ||
+    inputSummary.hasScamLandingSignals
+  );
+}
+
+// ─── Page Analysis Pipeline (scalable domain trust) ────────────────────────────
 async function handlePageAnalysis(tabId, payload, tabUrl) {
   if (!tabId) return;
 
   const { html = '', url = '', forms = [], inputSummary = {}, domain = '' } = payload || {};
+  const host = (domain || '').toLowerCase();
+  const sensitiveFields = hasSensitiveInputFields(inputSummary);
+  const runFullPipeline = shouldRunFullPipeline(inputSummary);
+
+  // ─── Step 1: Instant local whitelist (TOP_50) ────────────────────────────────
+  // Exception: form hosters (docs.google.com, etc.) + sensitive fields → run full pipeline
+  // (phishing forms that harvest card/credentials are common on these platforms).
+  const formHosterWithSensitive = isFormHoster(host) && sensitiveFields;
+  if (!formHosterWithSensitive && isInTop50(host)) {
+    console.log('[FraudShield][bg] Step 1: TOP_50 match, SAFE', { domain: host });
+    setTabFlags(tabId, [], tabUrl, 'ANALYZED', 0, SEVERITY.SAFE, [], inputSummary, forms);
+    updateTabBadge(tabId, [], 0, SEVERITY.SAFE);
+    clearBlockOnTab(tabId);
+    return { flags: [], status: 'analyzed', blocked: false, riskScore: 0, riskLevel: SEVERITY.SAFE, riskBreakdown: [], trustStatus: 'SAFE' };
+  }
+  if (formHosterWithSensitive) {
+    console.log('[FraudShield][bg] Form hoster + sensitive fields, running full pipeline', { domain: host });
+  }
+
+  // ─── Step 2: Global rank check (Tranco top 100k) ─────────────────────────────
+  // Skip for form hoster + sensitive: popularity doesn't help (docs.google.com is popular but phishing forms exist).
+  let domainTrust = 'UNKNOWN';
+  if (!formHosterWithSensitive) {
+    try {
+      domainTrust = await isDomainPopular(host);
+      console.log('[FraudShield][bg] Step 2: domain trust', { domain: host, domainTrust });
+    } catch (err) {
+      console.debug('[FraudShield] isDomainPopular failed:', err && err.message ? err.message : err);
+    }
+
+    if (domainTrust === 'SAFE' || domainTrust === 'TRUSTED') {
+      setTabFlags(tabId, [], tabUrl, 'ANALYZED', 0, SEVERITY.SAFE, [], inputSummary, forms);
+      updateTabBadge(tabId, [], 0, SEVERITY.SAFE);
+      clearBlockOnTab(tabId);
+      return { flags: [], status: 'analyzed', blocked: false, riskScore: 0, riskLevel: SEVERITY.SAFE, riskBreakdown: [], trustStatus: domainTrust };
+    }
+  }
+
+  // ─── Step 3: Targeted scanning — UNKNOWN + (sensitive fields OR scam landing signals) ────
+  if (!runFullPipeline) {
+    console.log('[FraudShield][bg] Step 3: no sensitive fields or scam signals, skip LLM', { domain: host });
+    setTabFlags(tabId, [], tabUrl, 'ANALYZED', 0, SEVERITY.SAFE, [], inputSummary, forms);
+    updateTabBadge(tabId, [], 0, SEVERITY.SAFE);
+    clearBlockOnTab(tabId);
+    return { flags: [], status: 'analyzed', blocked: false, riskScore: 0, riskLevel: SEVERITY.SAFE, riskBreakdown: [], trustStatus: domainTrust, skippedLLM: true };
+  }
+
+  // Run full pipeline: Gemini official + trust score + deep HTML inspection
+  let isOfficial = false;
+  try {
+    const officialResult = await verifyOfficialDomain(host);
+    isOfficial = officialResult.isOfficial === true;
+  } catch (err) {
+    console.debug('[FraudShield] Official domain check failed:', err && err.message ? err.message : err);
+  }
+
+  let trustScore = 0;
+  let trustThreshold = THRESHOLD.TRUST_SCORE_MIN;
+  try {
+    trustScore = await getDomainTrustScore(host);
+    const tConfig = await getTrustConfig();
+    trustThreshold = tConfig.trust_threshold;
+  } catch (err) {
+    console.debug('[FraudShield] Trust score failed:', err && err.message ? err.message : err);
+  }
+
+  // Never skip deep inspection for form hosters: domain is trusted but content may be phishing.
+  const skipDeepInspection = !formHosterWithSensitive && isOfficial && trustScore >= trustThreshold;
+  if (skipDeepInspection) {
+    setTabFlags(tabId, [], tabUrl, 'ANALYZED', 0, SEVERITY.SAFE, [], inputSummary, forms);
+    updateTabBadge(tabId, [], 0, SEVERITY.SAFE);
+    clearBlockOnTab(tabId);
+    return { flags: [], status: 'analyzed', blocked: false, riskScore: 0, riskLevel: SEVERITY.SAFE, riskBreakdown: [], isOfficial, trustScore };
+  }
+
+  // ─── Deep HTML / contextual risk (intent vs authority) ───────────────────────
   const flags = [];
   const riskBreakdown = [];
 
   try {
-    console.log('[FraudShield][bg] Received analysis payload', {
-      url,
-      domain,
-      summary: {
-        totalFields: inputSummary.totalFields,
-        sensitiveCount: inputSummary.sensitiveCount,
-        sensitiveTypes: inputSummary.sensitiveTypes,
-      },
-    });
-  } catch (e) {
-    // logging only
-  }
+    console.log('[FraudShield][bg] Stage 3 deep inspection', { url, domain: host });
+  } catch (e) {}
 
-  // Pass 1: cheap URL-only analysis before HTML-based checks.
+  // Pass 1: URL-only analysis
   try {
     const urlObj = new URL(url);
     const urlResult = await analyzeURL({
@@ -265,11 +521,8 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
     console.error('[FraudShield] URL analysis error:', err);
   }
 
-  // Heuristic: third-party form host (e.g. Google Forms) asking directly for
-  // clearly sensitive data in the visible text (credit cards, passwords, bank info, etc.).
-  // This does not rely on input attributes and helps when fields are generic text boxes.
+  // Heuristic: third-party form host asking for sensitive data
   try {
-    const host = (domain || '').toLowerCase();
     const isThirdPartyFormHost =
       /(^|\.)docs\.google\.com$/.test(host) ||
       /(^|\.)forms\.gle$/.test(host);
@@ -282,8 +535,8 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
           type: FLAG.CONTENT_MISMATCH,
           severity: SEVERITY.DANGER,
           title: 'Sensitive data requested via generic form',
-          description: 'This third-party form (e.g., Google Forms) is asking for passwords or financial details, which is a common scam pattern.',
-          details: 'Generic form hosts like Google Forms should not collect card numbers, bank logins, or passwords for other services.',
+          description: 'Form asks for passwords or financial details; likely scam.',
+          details: null,
           timestamp: Date.now(),
         });
       }
@@ -303,21 +556,15 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       });
 
       try {
-        console.log('[FraudShield][bg] LLM content analysis result', {
-          url,
-          domain,
-          result: contentResult,
-        });
-      } catch (e) {
-        // logging only
-      }
+        console.log('[FraudShield][bg] LLM content analysis result', { url, domain, result: contentResult });
+      } catch (e) {}
 
       if (contentResult?.flagged) {
         flags.push({
           type: FLAG.CONTENT_MISMATCH,
           severity: normalizeSeverity(contentResult.severity),
           title: contentResult.title || 'Sensitive data mismatch',
-          description: contentResult.description || 'This page is collecting sensitive data in a suspicious context.',
+          description: contentResult.description || 'Page collects sensitive data in a suspicious context.',
           details: contentResult.details || contentResult.legitimacyAssessment,
           timestamp: Date.now(),
         });
@@ -334,7 +581,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
         type: FLAG.FAKE_SITE,
         severity: normalizeSeverity(fakeResult.severity),
         title: fakeResult.title || 'Possible fake site',
-        description: fakeResult.description || 'This site may be impersonating a trusted brand.',
+        description: fakeResult.description || 'Site may be impersonating a trusted brand.',
         details: fakeResult.details,
         timestamp: Date.now(),
       });
@@ -390,6 +637,23 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
   setTabFlags(tabId, flags, tabUrl, 'ANALYZED', layered.score, layered.level, riskBreakdown, inputSummary, forms);
   updateTabBadge(tabId, flags, layered.score, layered.level);
 
+  const isHighRisk = layered.level === SEVERITY.DANGER || layered.score >= THRESHOLD.BLOCK || Boolean(getPrimaryDangerFlag(flags));
+  if (isHighRisk) {
+    const primaryFlag = getPrimaryDangerFlag(flags) || (layered.level !== SEVERITY.SAFE ? { title: 'High fraud risk', description: 'Multiple risk signals detected.' } : null);
+    const shortMessage = primaryFlag?.description || 'This page may be collecting sensitive data fraudulently.';
+    try {
+      chrome.notifications.create('fraudshield_high_risk_' + tabId + '_' + Date.now(), {
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('icons/icon48.png'),
+        title: 'FraudShield: High risk',
+        message: shortMessage.length > 100 ? shortMessage.slice(0, 97) + '...' : shortMessage,
+        priority: 2,
+      });
+    } catch (e) {
+      console.debug('[FraudShield] Notification create failed:', e && e.message ? e.message : e);
+    }
+  }
+
   const shouldBlock = layered.shouldBlock || Boolean(getPrimaryDangerFlag(flags));
   if (shouldBlock) {
     const primaryFlag = getPrimaryBlockFlag(flags, layered);
@@ -402,6 +666,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       riskScore: layered.score,
       riskLevel: layered.level,
       riskBreakdown,
+      highRiskNotification: isHighRisk,
       ...blockPayload,
     };
   }
@@ -414,6 +679,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
     riskScore: layered.score,
     riskLevel: layered.level,
     riskBreakdown,
+    highRiskNotification: isHighRisk,
   };
 }
 
@@ -459,26 +725,44 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
   if (/login|signin|verify|account|auth/i.test(urlText)) add(SCORE.AUTH_CONTEXT, 'Authentication context', 'URL/path suggests login or account verification.');
   if ((forms || []).length >= 3) add(4, 'Multiple forms', 'Multiple forms on the page increase complexity/risk.');
 
-  // Extra risk for third-party form hosts (e.g. Google Forms) collecting sensitive data.
-  // These are often used in scams to collect credentials or banking details via generic survey/collection tools.
   const host = (domain || '').toLowerCase();
-  const isThirdPartyFormHost =
-    /(^|\.)docs\.google\.com$/.test(host) ||
-    /(^|\.)forms\.gle$/.test(host);
+  const formHoster = isFormHoster(host);
+  const hasCardOrCredential = inputSummary.hasCredentialForm || inputSummary.hasCardForm || inputSummary.hasCardLikeForm;
 
-  if (isThirdPartyFormHost && sensitiveCount > 0) {
+  // Third-party form hosts (e.g. Google Forms) collecting sensitive data — high severity.
+  if (formHoster && sensitiveCount > 0) {
     add(
-      12,
+      SCORE.THIRD_PARTY_FORM_SENSITIVE,
       'Third-party form collecting sensitive data',
       'A generic form host (e.g., Google Forms) is asking for sensitive information, which is often used in scam campaigns.'
     );
+    if (hasCardOrCredential) {
+      add(
+        SCORE.FORM_HOSTER_PHISHING_BONUS,
+        'Phishing form hoster with card/credential',
+        'Form hosters asking for payment or login details are commonly used in scams.'
+      );
+    }
   }
 
-  // Extra risk for non-trusted domains that are collecting credentials or card details.
   const isTrustedBankDomain = isTrustedFinancialDomain(host);
-  if (!isTrustedBankDomain && (inputSummary.hasCredentialForm || inputSummary.hasCardForm || inputSummary.hasCardLikeForm)) {
+
+  // Scam landing page: "free gift card code", "unlock code", etc. — high severity.
+  if (inputSummary.hasScamLandingSignals) {
     add(
-      10,
+      SCORE.SCAM_LANDING_SIGNALS,
+      'Scam landing page signals',
+      'Page content suggests a gift card, free code, or prize-claim scam.'
+    );
+    if (!isTrustedBankDomain) {
+      add(25, 'Scam landing on untrusted domain', 'Suspicious scam-style content on a domain that is not a known brand.');
+    }
+  }
+
+  // Extra risk for non-trusted domains collecting credentials or card details.
+  if (!isTrustedBankDomain && hasCardOrCredential) {
+    add(
+      SCORE.SENSITIVE_ON_UNTRUSTED,
       'Sensitive form on untrusted domain',
       'This site is collecting login or payment details on a domain that is not a known financial institution.'
     );

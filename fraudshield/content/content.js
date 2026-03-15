@@ -69,6 +69,22 @@
     /account.?access/i,
   ];
 
+  // Scam landing page patterns — pages that promise free gift cards, unlock codes, etc.
+  // Often have no sensitive inputs but are pure scam content.
+  const SCAM_LANDING_PATTERNS = [
+    /free\s+gift\s+card/i,
+    /gift\s+card\s+code/i,
+    /unlock\s+(the\s+)?(last\s+)?code/i,
+    /claim\s+your\s+free/i,
+    /free\s+code\s+(for|to)/i,
+    /enter\s+code\s+to\s+unlock/i,
+    /congratulations.*(won|winner|prize)/i,
+    /you.?ve\s+won\s+a/i,
+    /claim\s+(your\s+)?(free\s+)?(reward|prize|gift)/i,
+    /redeem\s+your\s+free/i,
+    /free\s+reward\s+code/i,
+  ];
+
   function isPaymentPageByContext() {
     const signals = [
       effectiveUrl,
@@ -89,6 +105,20 @@
       document.querySelector('h2')?.textContent || '',
     ].join(' ');
     return AUTH_PAGE_PATTERNS.some((p) => p.test(signals));
+  }
+
+  function hasScamLandingSignals() {
+    try {
+      const text = [
+        document.title || '',
+        document.querySelector('h1')?.textContent || '',
+        document.querySelector('h2')?.textContent || '',
+        document.body?.innerText?.slice(0, 4000) || '',
+      ].join(' ');
+      return SCAM_LANDING_PATTERNS.some((p) => p.test(text));
+    } catch {
+      return false;
+    }
   }
 
   let lastAnalysisTime = 0;
@@ -160,6 +190,7 @@
       || scan.hasCardLikeForm
       || scan.hasPaymentIframe
       || scan.hasAuthIframe
+      || hasScamLandingSignals()
       || (isPaymentPageByContext() && scan.allFields.length > 0)
       || (isAuthPageByContext() && scan.allFields.length > 0)
       || hasAnyUserInput;
@@ -243,6 +274,7 @@
               hasPaymentIframe: scan.hasPaymentIframe,
               hasAuthIframe: scan.hasAuthIframe,
               iframeSignals: scan.iframeSignals,
+              hasScamLandingSignals: hasScamLandingSignals(),
             },
           },
         },
