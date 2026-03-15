@@ -1,6 +1,6 @@
-# GenAIFraud (SherLock)
+# SherLock: A Multimodal Agentic System Against Fraud
 
-GenAIFraud is a multi-component fraud-detection project centered around **SherLock**, a Chrome extension that analyzes web pages for phishing / scam signals, surfaces explainable risk flags, and can actively protect users by **blurring and locking sensitive inputs** on risky pages until the user explicitly acknowledges the warning.
+SherLock is a multi-component fraud-detection project centered around **SherLock**, a Chrome extension that analyzes web pages for phishing / scam signals, surfaces explainable risk flags, and can actively protect users by **blurring and locking sensitive inputs** on risky pages until the user explicitly acknowledges the warning.
 
 ## What’s included
 
