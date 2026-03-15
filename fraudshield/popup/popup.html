@@ -43,20 +43,16 @@
       <section class="section-group">
         <div class="section-label">MOBILE LINK</div>
         <div class="mobile-card">
-          <div class="mobile-status-row">
+          <button class="mobile-connect-row" id="connectPhoneBtn" type="button">
             <div class="mobile-icon-box">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
             </div>
             <div class="mobile-info">
-              <div class="mobile-status-label" id="mobileStatusLabel">Connecting...</div>
-              <div class="mobile-status-sub">Syncing with relay server</div>
+              <div class="mobile-status-label" id="mobileStatusLabel">Connect phone</div>
+              <div class="mobile-status-sub">Link Android/iOS calls to this laptop for voice fraud detection</div>
             </div>
             <div class="mobile-indicator" id="mobileIndicator"></div>
-          </div>
-          <div class="pair-code-row">
-            <span class="pair-code" id="pairCodeDisplay">——</span>
-            <button class="copy-btn" id="copyCodeBtn">COPY</button>
-          </div>
+          </button>
         </div>
       </section>
 
@@ -91,18 +87,18 @@
 
         <div class="setting-toggle-row">
           <div class="toggle-text">
-            <div class="toggle-title">Safety Notifications</div>
-            <div class="toggle-sub">Show a notification when a site is verified safe or flagged.</div>
-          </div>
-          <div class="toggle" id="toggleSafetyNotif" data-checked="false" role="switch" aria-checked="false" tabindex="0"></div>
-        </div>
-
-        <div class="setting-toggle-row">
-          <div class="toggle-text">
             <div class="toggle-title">Auto-Scan Forms</div>
             <div class="toggle-sub">Automatically scan when login or payment fields are detected.</div>
           </div>
           <div class="toggle" id="toggleAutoScan" data-checked="true" role="switch" aria-checked="true" tabindex="0"></div>
+        </div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Input Protection on Warning</div>
+            <div class="toggle-sub">Blur and lock sensitive inputs on medium risk pages until you confirm you understand the risk.</div>
+          </div>
+          <div class="toggle" id="toggleWarningInput" data-checked="true" role="switch" aria-checked="true" tabindex="0"></div>
         </div>
 
         <button class="save-btn" id="saveSettingsBtn">SAVE</button>

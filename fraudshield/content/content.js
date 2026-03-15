@@ -7,6 +7,7 @@
   'use strict';
 
   const AUTO_SCAN_FORMS_KEY = 'auto_scan_forms';
+  const WARNING_INPUT_PROTECTION_KEY = 'warning_input_protection';
 
   const DEBOUNCE_MS = 1000;         // Wait 1s after sensitive field detected before analyzing
   const REANALYZE_INTERVAL = 90000; // Don't re-scan same page more than once per 90s
@@ -128,8 +129,13 @@
   let overlayVisible = false;
   let mobileAlertActive = false;
   let autoScanFormsEnabled = true;
+  let warningInputProtectionEnabled = true;
   let debounceTimer = null;
   let pageBlocked = false;
+  let inputsLocked = false;
+  let lockedInputEls = [];
+  const lockedStateByEl = new WeakMap();
+  let warningUnlockPending = false;
 
   const effectiveUrl = window.top !== window.self
     ? (document.referrer || window.location.href)
@@ -143,14 +149,22 @@
         window.location.href.startsWith('chrome-extension://') ||
         window.location.href.startsWith('about:')) return;
 
-    chrome.storage.local.get([AUTO_SCAN_FORMS_KEY], (data) => {
+    chrome.storage.local.get([AUTO_SCAN_FORMS_KEY, WARNING_INPUT_PROTECTION_KEY], (data) => {
       autoScanFormsEnabled = data[AUTO_SCAN_FORMS_KEY] !== false;
+      warningInputProtectionEnabled = data[WARNING_INPUT_PROTECTION_KEY] !== false;
     });
 
     chrome.storage.onChanged.addListener((changes, areaName) => {
       if (areaName !== 'local') return;
       if (changes[AUTO_SCAN_FORMS_KEY]) {
         autoScanFormsEnabled = changes[AUTO_SCAN_FORMS_KEY].newValue !== false;
+      }
+      if (changes[WARNING_INPUT_PROTECTION_KEY]) {
+        warningInputProtectionEnabled = changes[WARNING_INPUT_PROTECTION_KEY].newValue !== false;
+        if (!warningInputProtectionEnabled) {
+          unlockSensitiveInputs();
+          removeWarningUnlockModal();
+        }
       }
     });
 
@@ -176,6 +190,14 @@
     const observer = new MutationObserver(() => {
       clearTimeout(mutationDebounce);
       mutationDebounce = setTimeout(checkAndMaybeTrigger, 800);
+
+      if (inputsLocked) {
+        try {
+          lockSensitiveInputs();
+        } catch {
+          // ignore
+        }
+      }
     });
 
     observer.observe(document.body || document.documentElement, {
@@ -229,12 +251,220 @@
     }
 
     if (message.type === 'BLOCK_PAGE') {
+      unlockSensitiveInputs();
+      removeWarningUnlockModal();
       showScamBlockPage(message.flags || [], message.blockMessage, message.blockTitle, message.riskScore, message.riskLevel, message.riskBreakdown || []);
     }
 
     if (message.type === 'CLEAR_BLOCK_PAGE') {
       removeScamBlockPage();
     }
+  }
+
+  function isSensitiveElement(el) {
+    try {
+      if (!el) return false;
+      const tag = String(el.tagName || '').toLowerCase();
+      if (!['input', 'textarea', 'select'].includes(tag)) return false;
+      if (tag === 'input') {
+        const t = String(el.type || '').toLowerCase();
+        if (['hidden', 'submit', 'button', 'reset', 'image', 'file'].includes(t)) return false;
+      }
+
+      const info = extractFieldInfo(el);
+      return Boolean(info?.sensitive);
+    } catch {
+      return false;
+    }
+  }
+
+  function lockSensitiveInputs() {
+    if (!warningInputProtectionEnabled) return;
+    if (pageBlocked) return;
+
+    const elements = Array.from(document.querySelectorAll('input, textarea, select'));
+    const sensitiveEls = elements.filter(isSensitiveElement);
+
+    lockedInputEls = sensitiveEls;
+    inputsLocked = true;
+
+    sensitiveEls.forEach((el) => {
+      if (!lockedStateByEl.has(el)) {
+        lockedStateByEl.set(el, {
+          disabled: Boolean(el.disabled),
+          readOnly: Boolean(el.readOnly),
+          tabIndex: typeof el.tabIndex === 'number' ? el.tabIndex : null,
+          styleFilter: el.style.filter || '',
+          styleWebkitFilter: el.style.webkitFilter || '',
+          stylePointerEvents: el.style.pointerEvents || '',
+          ariaDisabled: el.getAttribute('aria-disabled'),
+        });
+      }
+
+      try {
+        el.blur();
+      } catch {
+        // ignore
+      }
+
+      el.disabled = true;
+      el.readOnly = true;
+      el.setAttribute('aria-disabled', 'true');
+      el.style.pointerEvents = 'none';
+      el.style.filter = 'blur(6px)';
+      el.style.webkitFilter = 'blur(6px)';
+    });
+
+    showWarningDimmer();
+  }
+
+  function unlockSensitiveInputs() {
+    if (!inputsLocked) return;
+
+    lockedInputEls.forEach((el) => {
+      const prev = lockedStateByEl.get(el);
+      if (!prev) return;
+
+      try {
+        el.disabled = Boolean(prev.disabled);
+        el.readOnly = Boolean(prev.readOnly);
+        if (prev.ariaDisabled == null) el.removeAttribute('aria-disabled');
+        else el.setAttribute('aria-disabled', prev.ariaDisabled);
+        el.style.pointerEvents = prev.stylePointerEvents;
+        el.style.filter = prev.styleFilter;
+        el.style.webkitFilter = prev.styleWebkitFilter;
+      } catch {
+        // ignore
+      }
+    });
+
+    lockedInputEls = [];
+    inputsLocked = false;
+
+    warningUnlockPending = false;
+    removeWarningDimmer();
+  }
+
+  function showWarningDimmer() {
+    if (!warningInputProtectionEnabled) return;
+    if (pageBlocked) return;
+    const existing = document.getElementById('fs-warning-dimmer');
+    if (existing) {
+      existing.style.background = 'rgba(0,0,0,0.45)';
+      existing.style.backdropFilter = 'blur(2px)';
+      existing.style.webkitBackdropFilter = 'blur(2px)';
+      return;
+    }
+
+    const dim = document.createElement('div');
+    dim.id = 'fs-warning-dimmer';
+    dim.style.position = 'fixed';
+    dim.style.inset = '0';
+    dim.style.zIndex = '2147483643';
+    dim.style.background = 'rgba(0,0,0,0.45)';
+    dim.style.backdropFilter = 'blur(2px)';
+    dim.style.webkitBackdropFilter = 'blur(2px)';
+    dim.style.pointerEvents = 'auto';
+    dim.style.cursor = 'not-allowed';
+
+    const block = (e) => {
+      try {
+        e.preventDefault();
+        e.stopPropagation();
+        if (typeof e.stopImmediatePropagation === 'function') e.stopImmediatePropagation();
+      } catch {
+        // ignore
+      }
+      return false;
+    };
+
+    // Block most interactions with the underlying page while inputs are locked.
+    ['click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'touchstart', 'touchend'].forEach((evt) => {
+      dim.addEventListener(evt, block, true);
+    });
+
+    document.documentElement.appendChild(dim);
+  }
+
+  function removeWarningDimmer() {
+    const dim = document.getElementById('fs-warning-dimmer');
+    if (!dim) return;
+
+    // If inputs are still locked, keep an invisible interaction shield so the
+    // user can view the page but cannot click through.
+    if (inputsLocked && warningInputProtectionEnabled && !pageBlocked) {
+      dim.style.background = 'transparent';
+      dim.style.backdropFilter = 'none';
+      dim.style.webkitBackdropFilter = 'none';
+      dim.style.cursor = 'not-allowed';
+      return;
+    }
+
+    dim.remove();
+  }
+
+  function removeWarningUnlockModal() {
+    document.getElementById('fs-warning-unlock')?.remove();
+  }
+
+  function showWarningUnlockModal() {
+    if (!warningInputProtectionEnabled) return;
+    if (document.getElementById('fs-warning-unlock')) return;
+
+    const overlay = document.createElement('div');
+    overlay.id = 'fs-warning-unlock';
+    overlay.innerHTML = `
+      <div style="position:fixed;inset:0;z-index:2147483644;background:rgba(0,0,0,0.62);display:flex;align-items:center;justify-content:center;padding:18px;">
+        <div style="width:min(620px,96vw);background:linear-gradient(180deg, rgba(13,3,27,0.96) 0%, rgba(13,3,27,0.86) 100%);border:1px solid rgba(255,255,255,0.14);border-radius:16px;box-shadow:0 18px 70px rgba(0,0,0,0.65);backdrop-filter:blur(10px);overflow:hidden;">
+          <div style="padding:14px 14px;border-bottom:1px solid rgba(255,255,255,0.10);background:linear-gradient(135deg,#f59e0b 0%,#d97706 50%,#b45309 100%);display:flex;align-items:center;justify-content:space-between;gap:12px;">
+            <div style="font-size:12px;font-weight:900;letter-spacing:0.12em;text-transform:uppercase;color:rgba(255,255,255,0.92);">Medium Risk Protection</div>
+            <button id="fs-warning-unlock-close" style="appearance:none;-webkit-appearance:none;background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.18);color:#F9F6EE;width:30px;height:30px;border-radius:12px;cursor:pointer;font-size:18px;line-height:1;flex-shrink:0;display:flex;align-items:center;justify-content:center;">×</button>
+          </div>
+          <div style="padding:14px;">
+            <div style="font-size:13px;line-height:1.5;color:rgba(255,255,255,0.86);margin-bottom:10px;">Sensitive inputs are blurred and locked to reduce accidental data entry on this page.</div>
+            <div style="font-size:12px;line-height:1.5;color:rgba(255,255,255,0.68);margin-bottom:10px;">To continue, type: <strong style=\"color:rgba(255,255,255,0.92)\">I understand the risks</strong></div>
+            <input id="fs-warning-unlock-text" type="text" autocomplete="off" spellcheck="false" style="width:100%;background:rgba(255,255,255,0.06);border:1px solid rgba(255,255,255,0.12);border-radius:12px;padding:12px 12px;color:#F9F6EE;font-family:'Lexend Deca',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;font-size:13px;outline:none;" />
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:12px;">
+              <button id="fs-warning-unlock-btn" style="appearance:none;-webkit-appearance:none;background:linear-gradient(135deg,#f59e0b 0%,#d97706 50%,#b45309 100%);color:#fff;border:none;border-radius:12px;padding:12px 16px;font-size:13px;font-weight:800;cursor:pointer;">Unlock inputs</button>
+              <button id="fs-warning-keep-locked" style="appearance:none;-webkit-appearance:none;background:rgba(255,255,255,0.06);color:#F9F6EE;border:1px solid rgba(255,255,255,0.14);border-radius:12px;padding:12px 16px;font-size:13px;font-weight:700;cursor:pointer;">Keep locked</button>
+            </div>
+            <div id="fs-warning-unlock-error" style="margin-top:10px;font-size:12px;color:rgba(245,158,11,0.95);display:none;">Please type the exact phrase to unlock.</div>
+          </div>
+        </div>
+      </div>`;
+
+    document.documentElement.appendChild(overlay);
+
+    const close = () => {
+      removeWarningUnlockModal();
+      removeWarningDimmer();
+    };
+
+    overlay.querySelector('#fs-warning-unlock-close')?.addEventListener('click', close);
+    overlay.querySelector('#fs-warning-keep-locked')?.addEventListener('click', close);
+    overlay.addEventListener('click', (e) => {
+      if (e.target === overlay.firstElementChild) close();
+    });
+
+    overlay.querySelector('#fs-warning-unlock-btn')?.addEventListener('click', () => {
+      const val = String(overlay.querySelector('#fs-warning-unlock-text')?.value || '').trim();
+      const error = overlay.querySelector('#fs-warning-unlock-error');
+      if (val.toLowerCase() !== 'i understand the risks') {
+        if (error) error.style.display = 'block';
+        return;
+      }
+
+      unlockSensitiveInputs();
+      removeWarningUnlockModal();
+    });
+
+    setTimeout(() => {
+      try {
+        overlay.querySelector('#fs-warning-unlock-text')?.focus();
+      } catch {
+        // ignore
+      }
+    }, 40);
   }
 
   function runAnalysis(force = false) {
@@ -761,8 +991,8 @@
             ${hasDanger ? iconShield : (warningHatUrl ? `<img src="${warningHatUrl}" alt="SherLock" style="width:100%;height:100%;display:block;object-fit:contain;"/>` : iconShield)}
           </div>
           <div style="flex:1;min-width:0;">
-            <div style="font-size:15px;font-weight:900;letter-spacing:0.01em;">SherLock Alert</div>
-            <div style="font-size:10.5px;color:rgba(255,255,255,0.78);">${flags.length} issue${flags.length !== 1 ? 's' : ''} detected</div>
+            <div style="font-size:15px;font-weight:800;letter-spacing:0.01em;font-family:'Lexend Deca',system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif;">SherLock Alert</div>
+            <div style="font-size:12px;font-weight:700;color:rgba(255,255,255,0.82);">${flags.length} issue${flags.length !== 1 ? 's' : ''} detected</div>
           </div>
           <button id="fs-close-overlay" style="background:rgba(0,0,0,0.22);border:1px solid rgba(255,255,255,0.18);color:#F9F6EE;width:30px;height:30px;border-radius:12px;cursor:pointer;font-size:18px;line-height:1;flex-shrink:0;display:flex;align-items:center;justify-content:center;">×</button>
         </div>
@@ -774,16 +1004,31 @@
       </div>`;
 
     document.body.appendChild(overlay);
+
+    const normalized = String(riskLevel || '').toLowerCase();
+    if (normalized === 'warning' && warningInputProtectionEnabled) {
+      lockSensitiveInputs();
+      warningUnlockPending = true;
+    } else {
+      unlockSensitiveInputs();
+      removeWarningUnlockModal();
+    }
+
     document.getElementById('fs-close-overlay')?.addEventListener('click', () => {
       overlay.remove();
-      overlayVisible = false;
+      if (warningUnlockPending && inputsLocked && warningInputProtectionEnabled && !pageBlocked) {
+        showWarningUnlockModal();
+      }
     });
   }
 
   function escapeHtml(str) {
     return String(str || '')
-      .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
   }
 
 })();

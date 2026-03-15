@@ -3,8 +3,8 @@ let pollTimer = null;
 
 const SETTINGS_KEYS = {
   strictBlocking: 'strict_blocking',
-  safetyNotifications: 'safety_notifications',
   autoScanForms: 'auto_scan_forms',
+  warningInputProtection: 'warning_input_protection',
 };
 
 function qs(id) {
@@ -199,6 +199,7 @@ function openSettings() {
   const panel = qs('settingsPanel');
   const main = qs('app');
   if (!panel || !main) return;
+  document.body.classList.add('settings-open');
   panel.style.display = 'block';
 }
 
@@ -206,6 +207,7 @@ function closeSettings() {
   const panel = qs('settingsPanel');
   if (!panel) return;
   panel.style.display = 'none';
+  document.body.classList.remove('settings-open');
 }
 
 function bindToggle(el) {
@@ -224,24 +226,24 @@ async function loadSettings() {
   const data = await new Promise((resolve) => chrome.storage.local.get(keys, resolve));
 
   const strict = qs('toggleStrictBlocking');
-  const notif = qs('toggleSafetyNotif');
   const auto = qs('toggleAutoScan');
+  const warnInput = qs('toggleWarningInput');
 
   if (strict) setToggle(strict, Boolean(data[SETTINGS_KEYS.strictBlocking]));
-  if (notif) setToggle(notif, Boolean(data[SETTINGS_KEYS.safetyNotifications]));
   if (auto) setToggle(auto, data[SETTINGS_KEYS.autoScanForms] !== false);
+  if (warnInput) setToggle(warnInput, data[SETTINGS_KEYS.warningInputProtection] !== false);
 }
 
 async function saveSettings() {
   const strict = qs('toggleStrictBlocking');
-  const notif = qs('toggleSafetyNotif');
   const auto = qs('toggleAutoScan');
+  const warnInput = qs('toggleWarningInput');
   const saveStatus = qs('saveStatus');
 
   const settings = {
     [SETTINGS_KEYS.strictBlocking]: getToggle(strict),
-    [SETTINGS_KEYS.safetyNotifications]: getToggle(notif),
     [SETTINGS_KEYS.autoScanForms]: getToggle(auto),
+    [SETTINGS_KEYS.warningInputProtection]: getToggle(warnInput),
   };
 
   const resp = await sendToBackground({ type: 'SAVE_SETTINGS', settings });
@@ -255,7 +257,7 @@ function initUI() {
   const backBtn = qs('backBtn');
   const analyzeBtn = qs('analyzeBtn');
   const saveBtn = qs('saveSettingsBtn');
-  const copyCodeBtn = qs('copyCodeBtn');
+  const connectPhoneBtn = qs('connectPhoneBtn');
 
   if (settingsBtn) settingsBtn.addEventListener('click', () => openSettings());
   if (backBtn) backBtn.addEventListener('click', () => closeSettings());
@@ -263,21 +265,26 @@ function initUI() {
   if (saveBtn) saveBtn.addEventListener('click', () => saveSettings());
 
   const strict = qs('toggleStrictBlocking');
-  const notif = qs('toggleSafetyNotif');
   const auto = qs('toggleAutoScan');
+  const warnInput = qs('toggleWarningInput');
   if (strict) bindToggle(strict);
-  if (notif) bindToggle(notif);
   if (auto) bindToggle(auto);
+  if (warnInput) bindToggle(warnInput);
 
-  if (copyCodeBtn) {
-    copyCodeBtn.addEventListener('click', async () => {
-      const codeEl = qs('pairCodeDisplay');
-      const code = codeEl?.textContent || '';
-
+  if (connectPhoneBtn) {
+    connectPhoneBtn.addEventListener('click', () => {
       try {
-        await navigator.clipboard.writeText(code);
+        chrome.tabs.create({
+          url: 'https://support.microsoft.com/en-us/topic/phone-link-requirements-and-setup-cd2a1ee7-75a7-66a6-9d4e-bf22e735f9e3',
+        });
       } catch {
-        // ignore
+        try {
+          chrome.tabs.create({
+            url: 'https://www.microsoft.com/en-us/windows/sync-across-your-devices?r=1',
+          });
+        } catch {
+          // ignore
+        }
       }
     });
   }

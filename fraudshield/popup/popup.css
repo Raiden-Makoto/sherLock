@@ -21,6 +21,12 @@ body {
   overflow: hidden;
 }
 
+body.settings-open .header,
+body.settings-open .status-bar,
+body.settings-open .main-panel {
+  display: none;
+}
+
 .header {
   padding: 18px 20px;
   display: flex;
@@ -122,6 +128,37 @@ body {
 
 .mobile-status-label { font-size: 13px; font-weight: 600; }
 
+.mobile-status-sub {
+  font-size: 10px;
+  color: var(--text-dim);
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+.mobile-connect-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: transparent;
+  color: var(--text-white);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 12px 12px;
+  cursor: pointer;
+  text-align: left;
+  transition: all 0.2s ease;
+}
+
+.mobile-connect-row:hover {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.mobile-connect-row:active {
+  transform: translateY(1px);
+}
+
 .pair-code-row {
   margin-top: 12px;
   background: #000;
@@ -193,7 +230,7 @@ body {
 
 .activity-info { 
   font-weight: 500; 
-  font-size: 15px; 
+  font-size: 13px; 
 }
 
 /* ─── Settings Panel ─── */
@@ -206,6 +243,11 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+body.settings-open .settings-panel {
+  position: static;
+  inset: auto;
 }
 
 .settings-header {
@@ -232,13 +274,17 @@ body {
 .back-btn { 
   margin-left: auto; 
   background: none; 
-  border: 1px solid var(--border); 
+  border: 1px solid rgba(255, 255, 255, 0.55);
   color: #fff; 
   padding: 6px 12px; 
   border-radius: 8px; 
   font-size: 10px; 
   font-weight: 700; 
   letter-spacing: 0.12em; 
+}
+
+.back-btn:hover {
+  border-color: rgba(255, 255, 255, 0.75);
 }
 
 .setting-input {
@@ -297,10 +343,10 @@ body {
 .toggle::after {
   content: '';
   position: absolute;
-  top: 3px;
+  top: 4px;
   left: 3px;
-  width: 18px;
-  height: 18px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: rgba(255, 255, 255, 0.85);
   box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
@@ -313,10 +359,32 @@ body {
 }
 
 .toggle[data-checked="true"]::after {
-  left: 22px;
+  left: 24px;
   background: rgba(167, 243, 208, 0.95);
 }
 
-.save-btn { width: 100%; padding: 12px; background: #fff; color: #000; border: none; border-radius: 8px; font-weight: 600; cursor: pointer; }
+.save-btn {
+  width: 100%;
+  padding: 12px;
+  background: var(--green-btn);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 4px 10px rgba(0, 0, 0, 0.5);
+  transition: all 0.2s ease;
+}
+
+.save-btn:hover {
+  filter: brightness(1.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 6px 15px rgba(0, 0, 0, 0.6);
+}
+
+.save-btn:active {
+  transform: translateY(1px) scale(0.99);
+  filter: brightness(1.08);
+}
 
 @keyframes pulse { 50% { opacity: 0.5; } }
