@@ -3,121 +3,85 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>FraudShield</title>
+  <title>SherLock</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,600;1,400&family=Courier+Prime:wght@400;700&family=Lexend+Deca:wght@300;400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Lexend+Deca:wght@300;400;500;600&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <div id="app">
-    <!-- Header -->
     <header class="header">
-      <div class="header-shield">
-        <svg viewBox="0 0 24 24" fill="none" class="shield-icon">
-          <path d="M12 2L4 6v6c0 5.25 3.5 10.15 8 11.5C16.5 22.15 20 17.25 20 12V6L12 2z" fill="currentColor" opacity="0.15"/>
-          <path d="M12 2L4 6v6c0 5.25 3.5 10.15 8 11.5C16.5 22.15 20 17.25 20 12V6L12 2z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
-          <path d="M9 12l2 2 4-4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
+      <div class="header-logo-container">
+        <img src="../icons/icon48.png" alt="SherLock" class="header-icon" id="mainLogo" />
       </div>
       <div class="header-text">
-        <h1 class="header-title">FraudShield</h1>
-        <p class="header-sub">Financial Protection</p>
+        <h1 class="header-title">SherLock</h1>
+        <p class="header-sub">FINANCIAL INTELLIGENCE</p>
       </div>
-      <button class="settings-btn" id="settingsBtn" title="Settings">⚙</button>
+      <button class="settings-btn" id="settingsBtn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
+      </button>
     </header>
 
-    <!-- Status Bar -->
     <div class="status-bar" id="statusBar">
       <div class="status-dot" id="statusDot"></div>
-      <span class="status-text" id="statusText">Checking page…</span>
+      <span class="status-text" id="statusText">Checking page...</span>
     </div>
 
-    <!-- Main Panel -->
-    <main class="main-panel" id="mainPanel">
-
-      <!-- ── Flags Section ── -->
-      <section class="flags-section" id="flagsSection">
-        <div class="section-label">DETECTION FLAGS</div>
-        <div class="flags-list" id="flagsList">
-          <!-- Dynamically populated -->
-        </div>
+    <main class="main-panel">
+      <section class="section-group">
+        <div class="section-label">DETECTION METRICS</div>
+        <div class="flags-list" id="flagsList"></div>
       </section>
 
-      <!-- ── Mobile Pairing Section ── -->
-      <section class="mobile-section" id="mobileSection">
+      <section class="section-group">
         <div class="section-label">MOBILE LINK</div>
-        <div class="mobile-card" id="mobileCard">
+        <div class="mobile-card">
           <div class="mobile-status-row">
-            <div class="mobile-icon">📱</div>
+            <div class="mobile-icon-box">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
+            </div>
             <div class="mobile-info">
-              <div class="mobile-status-label" id="mobileStatusLabel">Not paired</div>
-              <div class="mobile-status-sub" id="mobileStatusSub">Link your phone to receive alerts</div>
+              <div class="mobile-status-label" id="mobileStatusLabel">Connecting...</div>
+              <div class="mobile-status-sub">Syncing with relay server</div>
             </div>
             <div class="mobile-indicator" id="mobileIndicator"></div>
           </div>
-          <div class="pair-code-row" id="pairCodeRow">
-            <span class="pair-code-label">Pair code:</span>
+          <div class="pair-code-row">
             <span class="pair-code" id="pairCodeDisplay">——</span>
-            <button class="copy-btn" id="copyCodeBtn">Copy</button>
+            <button class="copy-btn" id="copyCodeBtn">COPY</button>
           </div>
         </div>
-        <button class="secondary-btn" id="configureMobileBtn">Configure Mobile Relay</button>
       </section>
 
-      <!-- ── Analyze Button ── -->
       <div class="analyze-row">
-        <button class="analyze-btn" id="analyzeBtn">
-          <span class="analyze-icon">🔍</span>
-          Scan This Page
-        </button>
+        <button class="analyze-btn" id="analyzeBtn">Scan Page</button>
       </div>
 
-      <!-- ── Recent Activity ── -->
-      <section class="activity-section" id="activitySection">
-        <div class="section-label">LAST SCAN</div>
-        <div class="activity-info" id="activityInfo">No scan yet on this page.</div>
+      <section class="activity-section">
+        <div class="section-label">SESSION SUMMARY</div>
+        <div class="activity-info" id="activityInfo">Ready to secure your session.</div>
       </section>
-
     </main>
 
-    <!-- Settings Panel (hidden by default) -->
     <div class="settings-panel" id="settingsPanel" style="display:none;">
       <div class="settings-header">
-        <span>Settings</span>
-        <button class="back-btn" id="backBtn">← Back</button>
+        <button class="back-btn" id="backBtn">← BACK</button>
+        <span class="settings-title">SETTINGS</span>
       </div>
       <div class="settings-body">
-        <div class="setting-group">
-          <label class="setting-label">Mobile Relay URL</label>
-          <input type="text" class="setting-input" id="relayUrlInput" placeholder="https://your-relay-server.com" />
-          <div class="setting-hint">URL of your mobile relay server for receiving phone alerts.</div>
+        <label class="setting-label">Relay URL</label>
+        <input type="text" class="setting-input" id="relayUrlInput" placeholder="https://..." />
+        <label class="setting-label">Sync Code</label>
+        <div class="pair-row">
+          <input type="text" class="setting-input" id="pairCodeInput" />
+          <button class="gen-btn" id="genCodeBtn">GENERATE</button>
         </div>
-        <div class="setting-group">
-          <label class="setting-label">Pair Code</label>
-          <div class="pair-code-gen-row">
-            <input type="text" class="setting-input" id="pairCodeInput" placeholder="e.g. FS-1234" />
-            <button class="gen-btn" id="genCodeBtn">Generate</button>
-          </div>
-          <div class="setting-hint">Share this code with your FraudShield mobile app.</div>
-        </div>
-        <button class="save-btn" id="saveSettingsBtn">Save Settings</button>
-        <div class="save-status" id="saveStatus"></div>
-
-        <div class="setting-divider"></div>
-        <div class="setting-group">
-          <div class="section-label" style="margin-bottom:8px;">MOBILE RELAY SETUP GUIDE</div>
-          <div class="relay-guide">
-            <p>Your mobile app needs to POST alerts to:</p>
-            <code class="relay-endpoint">[relay-url]/alert?code=[pair-code]</code>
-            <p style="margin-top:8px;">Expected JSON body:</p>
-            <code class="relay-endpoint">{"active": true, "message": "Scam suspected"}</code>
-            <p style="margin-top:8px;">The extension polls <code>[relay-url]/poll?code=[pair-code]</code> every 5 seconds.</p>
-          </div>
-        </div>
+        <button class="save-btn" id="saveSettingsBtn">SAVE</button>
+        <div id="saveStatus" class="save-status"></div>
       </div>
     </div>
-
   </div>
   <script src="popup.js"></script>
 </body>

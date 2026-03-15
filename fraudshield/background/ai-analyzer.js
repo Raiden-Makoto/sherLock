@@ -1,10 +1,11 @@
 // FraudShield — AI Analyzer
-// Using an OpenAI-compatible endpoint via fetch()
+// Groq/OpenAI for content analysis; Gemini for official domain verification.
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_MODEL = "llama-3.3-70b-versatile";
 const OPENAI_API_URL = "https://api.openai.com/v1/chat/completions";
 const OPENAI_MODEL = "gpt-4.1-mini";
+const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 
 let cachedConfig = null;
 
@@ -26,6 +27,67 @@ async function getConfig() {
     console.debug("[FraudShield] Failed to load config.json:", err && err.message ? err.message : err);
     cachedConfig = {};
     return cachedConfig;
+  }
+}
+
+// ─── Official Domain Verification (Gemini) ────────────────────────────────────
+// Returns { isOfficial: boolean }. On error or LLM unsure, treat as not official (fail secure).
+export async function verifyOfficialDomain(domain) {
+  const config = await getConfig();
+  const apiKey = config.gemini_api_key || null;
+  const model = config.gemini_model || "gemini-1.5-flash";
+
+  if (!apiKey) {
+    console.debug("[FraudShield] No Gemini API key; treating domain as not verified official.");
+    return { isOfficial: false };
+  }
+
+  const timeoutMs = 15000;
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
+  const prompt = `You are a domain legitimacy checker. Answer ONLY with JSON, no other text.
+
+Is this domain an official or well-known entity for the service it appears to represent?
+Domain: ${domain}
+
+Consider: Is it the real company/brand domain (e.g. accounts.google.com = official Google), or a lookalike/phishing domain (e.g. accounts-google-security.com)?
+If you are unsure or the domain looks suspicious, answer false.
+
+Respond with exactly: {"isOfficial": true} or {"isOfficial": false}`;
+
+  try {
+    const url = `${GEMINI_BASE}/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        generationConfig: {
+          maxOutputTokens: 64,
+          temperature: 0,
+        },
+      }),
+      signal: controller.signal,
+    });
+    clearTimeout(timeoutId);
+
+    if (!response.ok) {
+      const errText = await response.text().catch(() => "");
+      console.debug("[FraudShield] Gemini API error:", response.status, errText);
+      return { isOfficial: false };
+    }
+
+    const data = await response.json();
+    const text = data.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || "";
+    const clean = text.replace(/```json|```/g, "").trim();
+    const parsed = JSON.parse(clean);
+    const isOfficial = parsed.isOfficial === true;
+    return { isOfficial };
+  } catch (err) {
+    clearTimeout(timeoutId);
+    console.debug("[FraudShield] Gemini official-domain check failed:", err && err.message ? err.message : err);
+    return { isOfficial: false };
   }
 }
 
