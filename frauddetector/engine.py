@@ -21,11 +21,20 @@ class Color:
     BOLD = '\033[1m'
 
 
+def _escape_for_applescript_shell(s):
+    """Escape for AppleScript double-quoted string and for shell single-quoted -e argument."""
+    s = s.replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ").replace("\r", " ")
+    s = s.replace("'", "'\\''")  # shell: ' inside '-quoted string is '\''
+    return s
+
+
 def trigger_system_alert(command, risk, reasoning):
     """Fires a macOS notification with sound (display only, no voice announcement)."""
     title = "FRAUD DETECTED: " + command
     message = f"Risk: {risk}% | {reasoning}"
-    os.system(f'osascript -e \'display notification "{message}" with title "{title}" sound name "Basso"\'')
+    t = _escape_for_applescript_shell(title)
+    m = _escape_for_applescript_shell(message)
+    os.system(f'osascript -e \'display notification "{m}" with title "{t}" sound name "Ping"\'')
 
 
 # --- 1. MODEL INITIALIZATION ---
@@ -66,9 +75,20 @@ async def analyze_call(sid, data):
     prompt = f"""<|im_start|>system
 You are a high-speed Fraud Detection AI. Analyze the transcript and metadata.
 
-LOGIC HIERARCHY:
-1. "HANG UP": Trigger this for confirmed scams, extortion, synthetic audio (TTS=True or Artifacts > 0.6), or when the caller mentions URLs or prepares to collect sensitive data.
-2. "CONTINUE": Safe human conversation with no actionable risk.
+SCAM PATTERNS (trigger HANG UP with high risk when present):
+- Impersonation + fake crisis + money: e.g. "I'm from Microsoft/IRS/bank", "your account has been hacked/compromised", then "you need to pay/deposit/transfer/wire" or "buy gift cards". No URL needed; the script alone is a scam.
+- Demands for payment, deposit, wire transfer, or gift cards to "fix" an account, tax issue, or refund.
+- Requests for passwords, SSN/SIN, credit card, or remote access "to verify" or "resolve" an issue.
+- Extortion or urgency: "pay now or we will arrest/suspend/close your account".
+- Any URL or "open your browser" in a support/verification context.
+
+GUARDRAILS:
+- Empty transcript, silence, or very short input (e.g. a single word like "you", "yes", "ok") is NOT enough to conclude scam. Default to CONTINUE with low risk.
+- Do NOT treat silence or minimal speech as evidence of TTS. Single common words alone are never scam.
+
+LOGIC:
+1. "HANG UP": Transcript contains any of the scam patterns above, or URLs/sensitive-data requests, or strong TTS+artifacts with suspicious speech.
+2. "CONTINUE": Silence, single words, short filler, or normal conversation with no scam patterns.
 
 OUTPUT STRICT JSON ONLY:
 {{
@@ -116,7 +136,7 @@ OUTPUT STRICT JSON ONLY:
              print(f"{Color.MAGENTA}[AUDIO FLAGS] TTS: {is_tts} | ARTIFACTS: {artifacts}{Color.RESET}")
 
         if command != "CONTINUE":
-            trigger_system_alert(command, risk, reasoning)
+            asyncio.get_event_loop().run_in_executor(None, lambda: trigger_system_alert(command, risk, reasoning))
 
         await sio.emit('command_response', res, to=sid)
 
