@@ -27,6 +27,11 @@
     <div class="status-bar" id="statusBar">
       <div class="status-dot" id="statusDot"></div>
       <span class="status-text" id="statusText">Checking page...</span>
+      <div class="status-right">
+        <div class="verified-badge" id="verifiedBadge" style="display:none;">
+          Verified Safe
+        </div>
+      </div>
     </div>
 
     <main class="main-panel">
@@ -38,25 +43,24 @@
       <section class="section-group">
         <div class="section-label">MOBILE LINK</div>
         <div class="mobile-card">
-          <div class="mobile-status-row">
+          <button class="mobile-connect-row" id="connectPhoneBtn" type="button">
             <div class="mobile-icon-box">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect><line x1="12" y1="18" x2="12.01" y2="18"></line></svg>
             </div>
             <div class="mobile-info">
-              <div class="mobile-status-label" id="mobileStatusLabel">Connecting...</div>
-              <div class="mobile-status-sub">Syncing with relay server</div>
+              <div class="mobile-status-label" id="mobileStatusLabel">Connect phone</div>
+              <div class="mobile-status-sub">Link Android/iOS calls to this laptop for voice fraud detection</div>
             </div>
             <div class="mobile-indicator" id="mobileIndicator"></div>
-          </div>
-          <div class="pair-code-row">
-            <span class="pair-code" id="pairCodeDisplay">——</span>
-            <button class="copy-btn" id="copyCodeBtn">COPY</button>
-          </div>
+          </button>
         </div>
       </section>
 
       <div class="analyze-row">
-        <button class="analyze-btn" id="analyzeBtn">Scan Page</button>
+        <button class="analyze-btn" id="analyzeBtn">
+          <span class="btn-label" id="analyzeBtnLabel">Scan Page</span>
+          <span class="btn-spinner" id="analyzeBtnSpinner" aria-hidden="true"></span>
+        </button>
       </div>
 
       <section class="activity-section">
@@ -67,17 +71,36 @@
 
     <div class="settings-panel" id="settingsPanel" style="display:none;">
       <div class="settings-header">
-        <button class="back-btn" id="backBtn">← BACK</button>
         <span class="settings-title">SETTINGS</span>
+        <button class="back-btn" id="backBtn">BACK</button>
       </div>
       <div class="settings-body">
-        <label class="setting-label">Relay URL</label>
-        <input type="text" class="setting-input" id="relayUrlInput" placeholder="https://..." />
-        <label class="setting-label">Sync Code</label>
-        <div class="pair-row">
-          <input type="text" class="setting-input" id="pairCodeInput" />
-          <button class="gen-btn" id="genCodeBtn">GENERATE</button>
+        <div class="section-label" style="margin-top: 6px;">PROTECTION</div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Strict Blocking</div>
+            <div class="toggle-sub">Block sensitive personal info entry on non-whitelisted sites.</div>
+          </div>
+          <div class="toggle" id="toggleStrictBlocking" data-checked="false" role="switch" aria-checked="false" tabindex="0"></div>
         </div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Auto-Scan Forms</div>
+            <div class="toggle-sub">Automatically scan when login or payment fields are detected.</div>
+          </div>
+          <div class="toggle" id="toggleAutoScan" data-checked="true" role="switch" aria-checked="true" tabindex="0"></div>
+        </div>
+
+        <div class="setting-toggle-row">
+          <div class="toggle-text">
+            <div class="toggle-title">Input Protection on Warning</div>
+            <div class="toggle-sub">Blur and lock sensitive inputs on medium risk pages until you confirm you understand the risk.</div>
+          </div>
+          <div class="toggle" id="toggleWarningInput" data-checked="true" role="switch" aria-checked="true" tabindex="0"></div>
+        </div>
+
         <button class="save-btn" id="saveSettingsBtn">SAVE</button>
         <div id="saveStatus" class="save-status"></div>
       </div>

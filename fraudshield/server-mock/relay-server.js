@@ -1,4 +1,4 @@
-// FraudShield — Mobile Relay Server (Reference Implementation)
+// SherLock — Mobile Relay Server (Reference Implementation)
 // A simple Express.js server that acts as the bridge between the mobile app
 // and the Chrome extension.
 //
@@ -67,7 +67,7 @@ app.get('/health', (req, res) => res.json({ status: 'ok', uptime: process.uptime
 
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
-  console.log(`FraudShield Relay Server running on port ${PORT}`);
+  console.log(`SherLock Relay Server running on port ${PORT}`);
   console.log('');
   console.log('Endpoints:');
   console.log('  POST   /alert?code=FS-XXXX   — Send alert from mobile app');

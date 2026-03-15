@@ -1,4 +1,4 @@
-// FraudShield — Background Service Worker
+// SherLock — Background Service Worker
 // Multi-stage pipeline: (1) Official domain verification, (2) Trust score, (3) Deep HTML inspection.
 
 import { analyzeURL, analyzePageWithAI, detectFakeSite, verifyOfficialDomain } from './ai-analyzer.js';
@@ -6,6 +6,8 @@ import { analyzeURL, analyzePageWithAI, detectFakeSite, verifyOfficialDomain } f
 // ─── Constants ────────────────────────────────────────────────────────────────
 const MOBILE_RELAY_URL_KEY = 'mobile_relay_url';
 const PAIR_CODE_KEY = 'pair_code';
+const STRICT_BLOCKING_KEY = 'strict_blocking';
+const SAFETY_NOTIFICATIONS_KEY = 'safety_notifications';
 
 // Layered scoring config — scores are additive; high-risk combos should reach DANGER (65+)
 const SCORE = {
@@ -109,7 +111,7 @@ async function isDomainPopular(hostname) {
       }
     }
   } catch (e) {
-    console.debug('[FraudShield] Trust cache read failed:', e && e.message ? e.message : e);
+    console.debug('[SherLock] Trust cache read failed:', e && e.message ? e.message : e);
   }
 
   let result = 'UNKNOWN';
@@ -118,6 +120,7 @@ async function isDomainPopular(hostname) {
       method: 'GET',
       headers: { Accept: 'application/json' },
     });
+
     if (resp.ok) {
       const data = await resp.json();
       const ranks = data.ranks || [];
@@ -127,7 +130,7 @@ async function isDomainPopular(hostname) {
       result = bestRank <= TRANCO_TOP_N ? 'TRUSTED' : 'UNKNOWN';
     }
   } catch (e) {
-    console.debug('[FraudShield] Tranco API failed:', e && e.message ? e.message : e);
+    console.debug('[SherLock] Tranco API failed:', e && e.message ? e.message : e);
   }
 
   try {
@@ -135,7 +138,7 @@ async function isDomainPopular(hostname) {
       [cacheKey]: { result, ts: Date.now() },
     });
   } catch (e) {
-    console.debug('[FraudShield] Trust cache write failed:', e && e.message ? e.message : e);
+    console.debug('[SherLock] Trust cache write failed:', e && e.message ? e.message : e);
   }
 
   return result;
@@ -248,6 +251,20 @@ let tabFlags = {}; // { [tabId]: { flags: [], lastAnalyzed: timestamp, url: '', 
 let mobileAlertActive = false;
 let mobileAlertMessage = '';
 
+let strictBlockingEnabled = false;
+let safetyNotificationsEnabled = false;
+
+async function loadLocalSettings() {
+  try {
+    const data = await chrome.storage.local.get([STRICT_BLOCKING_KEY, SAFETY_NOTIFICATIONS_KEY]);
+    strictBlockingEnabled = Boolean(data[STRICT_BLOCKING_KEY]);
+    safetyNotificationsEnabled = Boolean(data[SAFETY_NOTIFICATIONS_KEY]);
+  } catch {
+    strictBlockingEnabled = false;
+    safetyNotificationsEnabled = false;
+  }
+}
+
 // ─── Alarm-based polling ──────────────────────────────────────────────────────
 chrome.alarms.create('pollMobile', { periodInMinutes: 0.083 }); // ~5 seconds
 
@@ -290,10 +307,10 @@ async function pollMobileRelay() {
       if (wasInactive) {
         broadcastMobileAlert(mobileAlertMessage);
         updateAllTabBadges();
-        chrome.notifications.create('mobile_alert_' + Date.now(), {
+        if (safetyNotificationsEnabled) chrome.notifications.create('mobile_alert_' + Date.now(), {
           type: 'basic',
           iconUrl: '../icons/icon48.png',
-          title: '⚠️ FraudShield Mobile Alert',
+          title: '⚠️ SherLock Mobile Alert',
           message: mobileAlertMessage,
           priority: 2,
         });
@@ -314,7 +331,7 @@ async function pollMobileRelay() {
       mobile_last_poll: Date.now(),
     });
   } catch (err) {
-    console.debug('[FraudShield] Mobile relay poll failed:', err.message);
+    console.debug('[SherLock] Mobile relay poll failed:', err.message);
   }
 }
 
@@ -376,7 +393,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'SAVE_SETTINGS') {
-    chrome.storage.local.set(message.settings, () => {
+    chrome.storage.local.set(message.settings, async () => {
+      await loadLocalSettings();
       sendResponse({ success: true });
     });
     return true;
@@ -387,6 +405,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       chrome.tabs.sendMessage(tab.id, { type: 'TRIGGER_ANALYSIS' }).catch(() => {});
     });
     sendResponse({ success: true });
+    return true;
+  }
+
+  if (message.type === 'CLOSE_TAB') {
+    try {
+      if (tabId) {
+        chrome.tabs.remove(tabId, () => {
+          sendResponse({ success: true });
+        });
+        return true;
+      }
+    } catch (e) {
+      // ignore
+    }
+    sendResponse({ success: false });
     return true;
   }
 });
@@ -424,14 +457,14 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
   // (phishing forms that harvest card/credentials are common on these platforms).
   const formHosterWithSensitive = isFormHoster(host) && sensitiveFields;
   if (!formHosterWithSensitive && isInTop50(host)) {
-    console.log('[FraudShield][bg] Step 1: TOP_50 match, SAFE', { domain: host });
+    console.log('[SherLock][bg] Step 1: TOP_50 match, SAFE', { domain: host });
     setTabFlags(tabId, [], tabUrl, 'ANALYZED', 0, SEVERITY.SAFE, [], inputSummary, forms);
     updateTabBadge(tabId, [], 0, SEVERITY.SAFE);
     clearBlockOnTab(tabId);
     return { flags: [], status: 'analyzed', blocked: false, riskScore: 0, riskLevel: SEVERITY.SAFE, riskBreakdown: [], trustStatus: 'SAFE' };
   }
   if (formHosterWithSensitive) {
-    console.log('[FraudShield][bg] Form hoster + sensitive fields, running full pipeline', { domain: host });
+    console.log('[SherLock][bg] Form hoster + sensitive fields, running full pipeline', { domain: host });
   }
 
   // ─── Step 2: Global rank check (Tranco top 100k) ─────────────────────────────
@@ -440,9 +473,9 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
   if (!formHosterWithSensitive) {
     try {
       domainTrust = await isDomainPopular(host);
-      console.log('[FraudShield][bg] Step 2: domain trust', { domain: host, domainTrust });
+      console.log('[SherLock][bg] Step 2: domain trust', { domain: host, domainTrust });
     } catch (err) {
-      console.debug('[FraudShield] isDomainPopular failed:', err && err.message ? err.message : err);
+      console.debug('[SherLock] isDomainPopular failed:', err && err.message ? err.message : err);
     }
 
     if (domainTrust === 'SAFE' || domainTrust === 'TRUSTED') {
@@ -455,7 +488,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
 
   // ─── Step 3: Targeted scanning — UNKNOWN + (sensitive fields OR scam landing signals) ────
   if (!runFullPipeline) {
-    console.log('[FraudShield][bg] Step 3: no sensitive fields or scam signals, skip LLM', { domain: host });
+    console.log('[SherLock][bg] Step 3: no sensitive fields or scam signals, skip LLM', { domain: host });
     setTabFlags(tabId, [], tabUrl, 'ANALYZED', 0, SEVERITY.SAFE, [], inputSummary, forms);
     updateTabBadge(tabId, [], 0, SEVERITY.SAFE);
     clearBlockOnTab(tabId);
@@ -468,7 +501,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
     const officialResult = await verifyOfficialDomain(host);
     isOfficial = officialResult.isOfficial === true;
   } catch (err) {
-    console.debug('[FraudShield] Official domain check failed:', err && err.message ? err.message : err);
+    console.debug('[SherLock] Official domain check failed:', err && err.message ? err.message : err);
   }
 
   let trustScore = 0;
@@ -478,7 +511,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
     const tConfig = await getTrustConfig();
     trustThreshold = tConfig.trust_threshold;
   } catch (err) {
-    console.debug('[FraudShield] Trust score failed:', err && err.message ? err.message : err);
+    console.debug('[SherLock] Trust score failed:', err && err.message ? err.message : err);
   }
 
   // Never skip deep inspection for form hosters: domain is trusted but content may be phishing.
@@ -495,7 +528,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
   const riskBreakdown = [];
 
   try {
-    console.log('[FraudShield][bg] Stage 3 deep inspection', { url, domain: host });
+    console.log('[SherLock][bg] Stage 3 deep inspection', { url, domain: host });
   } catch (e) {}
 
   // Pass 1: URL-only analysis
@@ -518,7 +551,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       });
     }
   } catch (err) {
-    console.error('[FraudShield] URL analysis error:', err);
+    console.error('[SherLock] URL analysis error:', err);
   }
 
   // Heuristic: third-party form host asking for sensitive data
@@ -542,7 +575,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       }
     }
   } catch (err) {
-    console.debug('[FraudShield] Third-party form heuristic failed:', err && err.message ? err.message : err);
+    console.debug('[SherLock] Third-party form heuristic failed:', err && err.message ? err.message : err);
   }
 
   if (forms.length > 0 && inputSummary) {
@@ -556,7 +589,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       });
 
       try {
-        console.log('[FraudShield][bg] LLM content analysis result', { url, domain, result: contentResult });
+        console.log('[SherLock][bg] LLM content analysis result', { url, domain, result: contentResult });
       } catch (e) {}
 
       if (contentResult?.flagged) {
@@ -570,7 +603,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
         });
       }
     } catch (err) {
-      console.error('[FraudShield] Content analysis error:', err);
+      console.error('[SherLock] Content analysis error:', err);
     }
   }
 
@@ -587,7 +620,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       });
     }
   } catch (err) {
-    console.error('[FraudShield] Fake site detection error:', err);
+    console.error('[SherLock] Fake site detection error:', err);
   }
 
   if (mobileAlertActive) {
@@ -627,7 +660,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
       type: FLAG.LAYERED_RISK,
       severity: layered.level,
       title: layered.level === SEVERITY.DANGER ? 'High fraud risk score' : 'Elevated fraud risk score',
-      description: `Layered scoring rated this page ${layered.level} risk (${layered.score}/100).`,
+      description: `This page shows ${layered.level} risk (${layered.score}/100).`,
       details: formatBreakdownForHumans(layered.breakdown),
       score: layered.score,
       timestamp: Date.now(),
@@ -638,23 +671,39 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
   updateTabBadge(tabId, flags, layered.score, layered.level);
 
   const isHighRisk = layered.level === SEVERITY.DANGER || layered.score >= THRESHOLD.BLOCK || Boolean(getPrimaryDangerFlag(flags));
-  if (isHighRisk) {
+  if (mobileAlertActive && safetyNotificationsEnabled) {
     const primaryFlag = getPrimaryDangerFlag(flags) || (layered.level !== SEVERITY.SAFE ? { title: 'High fraud risk', description: 'Multiple risk signals detected.' } : null);
     const shortMessage = primaryFlag?.description || 'This page may be collecting sensitive data fraudulently.';
     try {
-      chrome.notifications.create('fraudshield_high_risk_' + tabId + '_' + Date.now(), {
+      chrome.notifications.create('sherlock_high_risk_' + tabId + '_' + Date.now(), {
         type: 'basic',
         iconUrl: chrome.runtime.getURL('icons/icon48.png'),
-        title: 'FraudShield: High risk',
+        title: 'SherLock: High risk',
         message: shortMessage.length > 100 ? shortMessage.slice(0, 97) + '...' : shortMessage,
         priority: 2,
       });
     } catch (e) {
-      console.debug('[FraudShield] Notification create failed:', e && e.message ? e.message : e);
+      console.debug('[SherLock] Notification create failed:', e && e.message ? e.message : e);
     }
   }
 
-  const shouldBlock = layered.shouldBlock || Boolean(getPrimaryDangerFlag(flags));
+  let shouldBlock = layered.shouldBlock || Boolean(getPrimaryDangerFlag(flags));
+
+  // Strict mode: if sensitive fields are present on a site that isn't whitelisted/trusted,
+  // block even at lower risk to prevent data entry.
+  if (!shouldBlock && strictBlockingEnabled && sensitiveFields) {
+    const trustedByList =
+      isInTop50(host) ||
+      isTrustedFinancialDomain(host) ||
+      domainTrust === 'SAFE' ||
+      domainTrust === 'TRUSTED' ||
+      Boolean(isOfficial);
+
+    if (!trustedByList) {
+      shouldBlock = true;
+    }
+  }
+
   if (shouldBlock) {
     const primaryFlag = getPrimaryBlockFlag(flags, layered);
     const blockPayload = buildBlockPayload(flags, primaryFlag, layered);
@@ -686,6 +735,7 @@ async function handlePageAnalysis(tabId, payload, tabUrl) {
 function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain }) {
   const breakdown = [];
   let score = 0;
+  let forcedBlock = false;
 
   const add = (points, label, reason) => {
     if (!points) return;
@@ -718,6 +768,31 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
   const sensitiveCount = Number(inputSummary.sensitiveCount || 0);
   if (sensitiveCount > 0) {
     add(Math.min(SCORE.SENSITIVE_FIELD_BONUS_CAP, sensitiveCount * 2), 'Sensitive fields volume', `${sensitiveCount} sensitive field(s) detected.`);
+  }
+
+  // Immediate escalation: full card details (number + expiry + CVC) on an untrusted/unknown domain.
+  // This is a high-confidence phishing/payment-harvesting signal.
+  try {
+    const sensitiveTypes = Array.isArray(inputSummary.sensitiveTypes) ? inputSummary.sensitiveTypes : [];
+    const hasCardNumber = sensitiveTypes.includes('cc-number');
+    const hasCvc = sensitiveTypes.includes('cc-csc');
+    const hasExp =
+      sensitiveTypes.includes('cc-exp') ||
+      (sensitiveTypes.includes('cc-exp-month') && sensitiveTypes.includes('cc-exp-year'));
+
+    const host = (domain || '').toLowerCase();
+    const trustedByList = isInTop50(host) || isTrustedFinancialDomain(host);
+
+    if (hasCardNumber && hasExp && hasCvc && !trustedByList) {
+      add(
+        45,
+        'Full card details requested',
+        'Page is asking for card number, expiry date, and security code on a domain that is not known/trusted.'
+      );
+      forcedBlock = true;
+    }
+  } catch {
+    // Ignore escalation if parsing fails.
   }
 
   const urlText = `${url || ''} ${domain || ''}`;
@@ -768,6 +843,20 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
     );
   }
 
+  // Escalation: payment/card-like data collection plus multiple sensitive fields on an untrusted domain
+  // should be treated as critical even if the numeric score would land in WARNING.
+  if (!isTrustedBankDomain) {
+    const isPaymentLike = Boolean(inputSummary.hasCardForm || inputSummary.hasCardLikeForm);
+    const sc = Number(inputSummary.sensitiveCount || 0);
+    if (isPaymentLike && sc >= 4) {
+      add(
+        25,
+        'Possible payment data harvesting',
+        'This page appears to be collecting payment details on an untrusted domain.'
+      );
+    }
+  }
+
   // Reduce false positives on major, well-known banking domains when there are no
   // explicit URL/fake-site/mobile-alert flags (only structural/sensitivity signals).
   const hasExplicitHighRiskFlag = (flags || []).some((flag) =>
@@ -784,16 +873,34 @@ function computeLayeredRisk({ flags, inputSummary = {}, forms = [], url, domain 
 
   score = Math.max(0, Math.min(100, score));
   const level = score >= THRESHOLD.DANGER ? SEVERITY.DANGER : score >= THRESHOLD.WARNING ? SEVERITY.WARNING : SEVERITY.SAFE;
-  const shouldBlock = score >= THRESHOLD.BLOCK || flags.some((flag) => flag.type === FLAG.MOBILE_ALERT && flag.severity === SEVERITY.DANGER);
+  const shouldBlock =
+    forcedBlock ||
+    score >= THRESHOLD.BLOCK ||
+    flags.some((flag) => flag.type === FLAG.MOBILE_ALERT && flag.severity === SEVERITY.DANGER);
 
   return { score, level, shouldBlock, breakdown };
 }
 
 function formatBreakdownForHumans(breakdown) {
-  return breakdown
-    .slice(0, 5)
-    .map((item) => `+${item.points}: ${item.label}${item.reason ? ` — ${item.reason}` : ''}`)
-    .join(' | ');
+  const items = Array.isArray(breakdown) ? breakdown : [];
+  const top = items
+    .slice()
+    .sort((a, b) => Number(b?.points || 0) - Number(a?.points || 0))
+    .slice(0, 3);
+
+  const sentences = top
+    .map((item) => {
+      const reason = String(item?.reason || '').trim();
+      const label = String(item?.label || '').trim();
+      const base = reason || label;
+      if (!base) return '';
+      const s = base.endsWith('.') ? base : base + '.';
+      return s;
+    })
+    .filter(Boolean);
+
+  if (!sentences.length) return '';
+  return `Main reasons: ${sentences.join(' ')}`;
 }
 
 function normalizeSeverity(value) {
@@ -809,7 +916,7 @@ function getPrimaryDangerFlag(flags) {
 function getPrimaryBlockFlag(flags, layered) {
   return getPrimaryDangerFlag(flags) || (layered.level !== SEVERITY.SAFE ? {
     title: layered.level === SEVERITY.DANGER ? 'High fraud risk score' : 'Elevated fraud risk score',
-    description: `FraudShield blocked this page after layered scoring reached ${layered.score}/100.`,
+    description: `SherLock blocked this page after layered scoring reached ${layered.score}/100.`,
     severity: layered.level,
   } : null);
 }
@@ -817,7 +924,7 @@ function getPrimaryBlockFlag(flags, layered) {
 function buildBlockPayload(flags, dangerFlag, layered) {
   return {
     blockTitle: dangerFlag?.title || 'Website Blocked',
-    blockMessage: dangerFlag?.description || 'FraudShield blocked this page because it appears to be a scam or phishing website.',
+    blockMessage: dangerFlag?.description || 'SherLock blocked this page because it appears to be a scam or phishing website.',
     flags,
     riskScore: layered?.score ?? null,
     riskLevel: layered?.level ?? null,
@@ -898,7 +1005,7 @@ function buildTabState(tabId) {
     ...state,
     blocked: Boolean(dangerFlag) || state.riskScore >= THRESHOLD.BLOCK,
     blockTitle: dangerFlag?.title || (state.riskScore >= THRESHOLD.BLOCK ? 'Website Blocked' : null),
-    blockMessage: dangerFlag?.description || (state.riskScore >= THRESHOLD.BLOCK ? `FraudShield blocked this page because the layered risk score reached ${state.riskScore}/100.` : null),
+    blockMessage: dangerFlag?.description || (state.riskScore >= THRESHOLD.BLOCK ? `SherLock blocked this page because the layered risk score reached ${state.riskScore}/100.` : null),
     mobileAlert: {
       active: mobileAlertActive,
       message: mobileAlertMessage,
@@ -953,4 +1060,4 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
   }
 });
 
-console.log('[FraudShield] Service worker started.');
+console.log('[SherLock] Service worker started.');

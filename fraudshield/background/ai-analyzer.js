@@ -1,4 +1,4 @@
-// FraudShield — AI Analyzer
+// SherLock — AI Analyzer
 // Groq/OpenAI for content analysis; Gemini for official domain verification.
 
 const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
@@ -16,7 +16,7 @@ async function getConfig() {
     const url = chrome.runtime.getURL('config.json');
     const resp = await fetch(url);
     if (!resp.ok) {
-      console.debug("[FraudShield] config.json not found or not readable; using empty config.");
+      console.debug("[SherLock] config.json not found or not readable; using empty config.");
       cachedConfig = {};
       return cachedConfig;
     }
@@ -24,7 +24,7 @@ async function getConfig() {
     cachedConfig = raw || {};
     return cachedConfig;
   } catch (err) {
-    console.debug("[FraudShield] Failed to load config.json:", err && err.message ? err.message : err);
+    console.debug("[SherLock] Failed to load config.json:", err && err.message ? err.message : err);
     cachedConfig = {};
     return cachedConfig;
   }
@@ -38,7 +38,7 @@ export async function verifyOfficialDomain(domain) {
   const model = config.gemini_model || "gemini-1.5-flash";
 
   if (!apiKey) {
-    console.debug("[FraudShield] No Gemini API key; treating domain as not verified official.");
+    console.debug("[SherLock] No Gemini API key; treating domain as not verified official.");
     return { isOfficial: false };
   }
 
@@ -74,7 +74,7 @@ Respond with exactly: {"isOfficial": true} or {"isOfficial": false}`;
 
     if (!response.ok) {
       const errText = await response.text().catch(() => "");
-      console.debug("[FraudShield] Gemini API error:", response.status, errText);
+      console.debug("[SherLock] Gemini API error:", response.status, errText);
       return { isOfficial: false };
     }
 
@@ -86,7 +86,7 @@ Respond with exactly: {"isOfficial": true} or {"isOfficial": false}`;
     return { isOfficial };
   } catch (err) {
     clearTimeout(timeoutId);
-    console.debug("[FraudShield] Gemini official-domain check failed:", err && err.message ? err.message : err);
+    console.debug("[SherLock] Gemini official-domain check failed:", err && err.message ? err.message : err);
     return { isOfficial: false };
   }
 }
@@ -227,7 +227,7 @@ async function callModel(prompt) {
     }
 
     if (!apiKey) {
-      console.debug("[FraudShield] No API key configured in config.json; skipping remote analysis and treating as safe.");
+      console.debug("[SherLock] No API key configured in config.json; skipping remote analysis and treating as safe.");
       return JSON.stringify({
         flagged: false,
         severity: "safe",
@@ -271,7 +271,7 @@ async function callModel(prompt) {
     return data.choices?.[0]?.message?.content || "";
   } catch (err) {
     // Swallow DOMException AbortError / network errors and degrade gracefully.
-    console.debug("[FraudShield] Model call failed, treating as safe:", err && err.message ? err.message : err);
+    console.debug("[SherLock] Model call failed, treating as safe:", err && err.message ? err.message : err);
     // Return JSON string so callers still get a valid object through parseJSON.
     return JSON.stringify({
       flagged: false,
@@ -292,7 +292,7 @@ function parseJSON(text) {
     const clean = text.replace(/```json|```/g, "").trim();
     return JSON.parse(clean);
   } catch {
-    console.error("[FraudShield] JSON parse failed:", text);
+    console.error("[SherLock] JSON parse failed:", text);
     return {
       flagged: false,
       severity: "safe",
